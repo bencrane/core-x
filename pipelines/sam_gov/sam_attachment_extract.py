@@ -108,8 +108,11 @@ COMPACT_TARGET_ROWS = int(os.environ.get("COMPACT_TARGET_ROWS", str(1_048_576)))
 # ── Routing regex (spec §5.2 — token-boundary, NOT substring ILIKE; applied to lower(file_name)) ──
 SCOPE_RX = (r"(^|[^a-z])(sow|pws|p\.?w\.?s|s\.?o\.?w|soo|statement of work|performance work statement|"
             r"scope of work|statement of objectives|specifications?|drawings?|salient charact)([^a-z]|$)")
-DROP_RX = (r"(^|[^a-z])(sf ?1449|sf ?30|sf ?33|sf ?18|ppq|past performance questionnaire|"
-           r"representations? and certifications?|cdrl)([^a-z]|$)")
+DROP_RX = os.environ.get(
+    "SAM_DROP_RX",
+    r"(^|[^a-z])(sf ?1449|sf ?30|sf ?33|sf ?18|ppq|past performance questionnaire|"
+    r"representations? and certifications?|cdrl)([^a-z]|$)",
+)
 
 # ── Content-truth triage regex (spec §7.4 — run on extracted text; case-insensitive: header patterns
 #    are upper-cased, the labor lexicon lower-cased, both matched against the same body) ───────────
