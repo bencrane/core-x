@@ -724,10 +724,13 @@ def ingest_nppes(snapshot_month: str | None = None, source_url: str | None = Non
         dataset_uri = _month_uri(snapshot_month)
         print(f"NPPES capture → snapshot={snapshot_month}  src={source_file}\n  {dataset_uri}")
 
-        # 3) Download ZIP, extract the core CSV, drop the ZIP immediately.
+        # 3) Download ZIP, archive raw ZIP to R2 landing, extract the core CSV, drop the ZIP immediately.
         zip_path = os.path.join(SCRATCH_DIR, source_file)
         zip_bytes = _download(source_url, zip_path)
         print(f"  downloaded {zip_bytes:,} bytes → {zip_path}")
+        landing_key = f"landing/nppes/{snapshot_month}/{source_file}"
+        _s3_client().upload_file(zip_path, BUCKET, landing_key)
+        print(f"  archived raw ZIP → s3://{BUCKET}/{landing_key}")
         csv_path, source_member = _extract_core_csv(zip_path, SCRATCH_DIR)
         csv_bytes = os.path.getsize(csv_path)
         print(f"  extracted core member {source_member} ({csv_bytes:,} bytes)")
