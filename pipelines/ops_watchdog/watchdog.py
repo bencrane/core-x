@@ -222,6 +222,39 @@ def _check_serving_artifact(healthz_max_age_days: int) -> list[str]:
     return findings
 
 
+def _check_hung_ingests(cur, hung_ingest_minutes: int) -> list[str]:
+    cur.execute(
+        """
+        SELECT table_name
+        FROM information_schema.columns
+        WHERE table_schema = 'ops' AND table_name = ANY(%s)
+        GROUP BY table_name
+        HAVING bool_or(column_name = 'status') AND bool_or(column_name = 'started_at')
+        ORDER BY table_name
+        """,
+        (IN_SCOPE_RUNS_TABLES,),
+    )
+    findings = []
+    for (table,) in cur.fetchall():
+        cur.execute(
+            f"""
+            SELECT status, count(*), min(started_at)::text
+            FROM ops."{table}"
+            WHERE lower(status) IN ('running', 'in_progress', 'started')
+              AND started_at < now() - make_interval(mins => %s)
+              AND started_at >= now() - interval '24 hours'
+            GROUP BY status
+            """,
+            (hung_ingest_minutes,),
+        )
+        for st, n, oldest in cur.fetchall():
+            findings.append(
+                f"HUNG INGEST: ops.{table} has {n} '{st}' row(s) running "
+                f">{hung_ingest_minutes}m (oldest {oldest})"
+            )
+    return findings
+
+
 def _check_error_rows(cur, error_window_hours: int) -> list[str]:
     cur.execute(
         """
@@ -358,6 +391,7 @@ def check(
                 sidecar_enabled = _sidecar_checks_enabled(cur)
                 if sidecar_enabled:
                     findings += _check_hung_sidecar_build(cur, hung_build_minutes)
+                findings += _check_hung_ingests(cur, hung_build_minutes)
                 findings += _check_error_rows(cur, error_window_hours)
                 findings += _check_cadence(cur)
     except Exception as exc:  # noqa: BLE001 — the watchdog itself failing is an alert
