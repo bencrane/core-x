@@ -89,21 +89,28 @@ CO_SOS_BITMAP_INDEXES = [
     "principal_state",  # 74 categoricals; primary geo filter
 ]
 
-image = modal.Image.debian_slim(python_version="3.12").pip_install(
-    "duckdb>=1.5,<2",       # >=1.5 guarantees to_arrow_table; <2 stays below the v2.0 break
-    "lancedb>=0.15",
-    "pylance>=7",           # provides `import lance`; lancedb does not re-export it
-    "pyarrow>=17",
-    "boto3>=1.35",          # R2 landing read
-    "requests>=2.32",       # Trigger callback
-    "psycopg[binary]>=3.2",  # ops.* terminal state
-).env(
-    # BTREE scalar-index builds sort the column. Lance's spill-to-disk sorter
-    # uses a small bounded DataFusion memory pool that OOMs on high-cardinality
-    # string columns (here entity_name ~3.06M rows + agent_organization_name).
-    # Force the in-memory sort path (uses the container's 16 GiB) so every index
-    # builds. See lance-format/lance#2650.
-    {"LANCE_BYPASS_SPILLING": "true"}
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install(
+        "duckdb>=1.5,<2",       # >=1.5 guarantees fetch_record_batch; <2 stays below the v2.0 break
+        "lancedb>=0.15",
+        "pylance>=7",           # provides `import lance`; lancedb does not re-export it
+        "pyarrow>=17",
+        "boto3>=1.35",          # R2 landing read/write
+        "requests>=2.32",       # SODA fetch + Trigger callback
+        "psycopg[binary]>=3.2",  # ops.* terminal state
+    )
+    .env(
+        {
+            "TMPDIR": "/tmp",
+            "LANCE_MEM_POOL_SIZE": str(24 * 1024**3),
+            "LANCE_MAX_TEMP_DIRECTORY_SIZE": str(200 * 1024**3),
+            "AWS_RESPONSE_CHECKSUM_VALIDATION": "when_required",
+            "AWS_REQUEST_CHECKSUM_CALCULATION": "when_required",
+            "LANCE_BYPASS_SPILLING": "true",
+        }
+    )
+    .add_local_python_source("core", "pipelines._shared")
 )
 
 app = modal.App("co-sos-entities", image=image)
@@ -214,9 +221,12 @@ def _build_sql(csv_path: str, source_file: str, snapshot_date: str) -> str:
         return f'nullif(trim("{src}"), \'\') AS {dst}'
 
     def datecol(src: str, dst: str) -> str:
-        # CO form dates are zero-padded MM/DD/YYYY; TRY_STRPTIME→DATE, blank → NULL.
+        # Handle both SODA ISO timestamps (1869-11-13T00:00:00.000) and MM/DD/YYYY CSV dates.
         return (
-            f"TRY_CAST(TRY_STRPTIME(nullif(trim(\"{src}\"), ''), '%m/%d/%Y') AS DATE) AS {dst}"
+            f"COALESCE("
+            f"TRY_CAST(nullif(trim(\"{src}\"), '') AS DATE), "
+            f"TRY_CAST(TRY_STRPTIME(nullif(trim(\"{src}\"), ''), '%m/%d/%Y') AS DATE)"
+            f") AS {dst}"
         )
 
     projections = (
@@ -231,8 +241,11 @@ WITH raw AS (
         '{lit(csv_path)}',
         all_varchar = true,
         header = true,
-        sample_size = -1,
-        ignore_errors = false
+        quote = '"',
+        escape = '"',
+        strict_mode = false,
+        ignore_errors = true,
+        sample_size = -1
     )
 )
 SELECT
@@ -341,61 +354,73 @@ def _post_callback(url, payload, attempts: int = 3) -> None:
 @app.function(
     secrets=[modal.Secret.from_name("r2-credentials"), modal.Secret.from_name("hqx-postgres")],
     timeout=60 * 60,
-    memory=16384,
-    cpu=4.0,
+    memory=24576,
+    ephemeral_disk=524288,
+    cpu=6.0,
 )
 def ingest_co_sos(
-    key: str = DEFAULT_KEY,
+    key: str | None = None,
     snapshot_date: str | None = None,
+    fetch_from_soda: bool = True,
     trigger_callback_url: str | None = None,
 ) -> dict:
-    """Download the landed CSV → DuckDB project/cast → Arrow → Lance overwrite →
-    BTREE/BITMAP index, then record ops.* state and wake Trigger. Re-raises on
-    failure so the Modal call is marked failed."""
+    """Fetch from data.colorado.gov SODA (``4ykn-tg5h``) or read a landed CSV → DuckDB
+    project/cast → local NVMe Lance v2.1 overwrite + local BTREE/BITMAP indexes → 16-thread
+    boto3 upload (``_versions/`` last), then record ops.* state and wake Trigger."""
     import datetime as dt
     import os.path
+    import shutil
+    import tempfile
 
     import duckdb
-    import lance
+
+    from pipelines._shared.public_ingest_common import (
+        download_socrata_soda_parallel_csv,
+        publish_duckdb_query_to_lance,
+    )
 
     started_at = dt.datetime.now(dt.timezone.utc)
-    filename = key.rsplit("/", 1)[-1]
-    snap = snapshot_date or _snapshot_from_key(key) or started_at.date().isoformat()
+    snap = snapshot_date or (_snapshot_from_key(key) if key else None) or started_at.date().isoformat()
+    landing_key = key or f"landing/co_sos/4ykn-tg5h_{snap}.csv"
+    filename = landing_key.rsplit("/", 1)[-1]
+    stage = tempfile.mkdtemp(prefix="co_sos_")
     rows = 0
     status = "error"
     error: str | None = None
 
     try:
-        so = _r2_storage_options()
         s3 = _s3_client()
-
-        scratch = os.path.join(SCRATCH_DIR, filename)
-        s3.download_file(BUCKET, key, scratch)  # I/O only — clean UTF-8, no transcode
+        scratch = os.path.join(stage, filename)
+        if fetch_from_soda and key is None:
+            download_socrata_soda_parallel_csv("data.colorado.gov", "4ykn-tg5h", scratch, page_size=100_000, workers=6)
+            s3.upload_file(scratch, BUCKET, landing_key)
+        else:
+            s3.download_file(BUCKET, landing_key, scratch)
 
         con = duckdb.connect(":memory:")
         try:
-            con.execute("PRAGMA threads=4;")
-            table = con.sql(_build_sql(scratch, filename, snap)).to_arrow_table()
+            con.execute("PRAGMA threads=6;")
+            spill = os.path.join(stage, "spill")
+            os.makedirs(spill, exist_ok=True)
+            con.execute(f"PRAGMA temp_directory='{spill}';")
+            sql = _build_sql(scratch, filename, snap)
+            rows, _idxs = publish_duckdb_query_to_lance(
+                con,
+                sql,
+                DATASET_URI,
+                btree_cols=CO_SOS_BTREE_INDEXES,
+                bitmap_cols=CO_SOS_BITMAP_INDEXES,
+                stage_root=stage,
+            )
         finally:
             con.close()
-        rows = table.num_rows
-
-        lance.write_dataset(
-            table,
-            DATASET_URI,
-            mode="overwrite",
-            data_storage_version=DATA_STORAGE_VERSION,
-            max_rows_per_file=MAX_ROWS_PER_FILE,
-            max_bytes_per_file=MAX_BYTES_PER_FILE,
-            storage_options=so,
-        )
         print(f"Wrote {rows:,} rows → {DATASET_URI} (snapshot {snap})")
-        _create_indexes(so)
         status = "success"
     except Exception as exc:  # noqa: BLE001 — terminal handling below + re-raise
         error = str(exc)
         status = "error"
     finally:
+        shutil.rmtree(stage, ignore_errors=True)
         completed_at = dt.datetime.now(dt.timezone.utc)
         _record_run(filename, snap, DATASET_URI, int(rows), status, error,
                     started_at, completed_at)
@@ -406,7 +431,7 @@ def ingest_co_sos(
         )
 
     if status != "success":
-        raise RuntimeError(f"CO SoS ingest failed for {key}: {error}")
+        raise RuntimeError(f"CO SoS ingest failed for {landing_key}: {error}")
     return {"feed": FEED, "source_file": filename, "rows_processed": int(rows),
             "snapshot_date": snap, "dataset_uri": DATASET_URI, "status": status}
 

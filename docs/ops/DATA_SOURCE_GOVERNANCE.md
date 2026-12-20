@@ -33,7 +33,17 @@ doppler run -p core-x -c prd -- .venv/bin/python scripts/data_source_status.py -
 
 ## Domains
 
-The registry tracks **70** primary data sources organized strictly by source domain (`environmental`, `regulatory_labor`, `state_registries`, `financial`, `govcon`, `healthcare`, `sba_credit`, `entity_geo`, `macro_reference`, `ip_securities`, `derived_marts`) with declarative pipeline and ledger names (zero brand-specific naming).
+The registry tracks **79** primary data sources organized strictly by source domain (`environmental`, `regulatory_labor`, `state_registries`, `financial`, `govcon`, `healthcare`, `sba_credit`, `entity_geo`, `macro_reference`, `ip_securities`, `derived_marts`) with declarative pipeline and ledger names (zero brand-specific naming).
+
+### Census Surveys, Federal Reserve Surveys, SEC Form D & Open-Data SoS Pipelines
+
+Deployed with Trigger.dev v4 schedules in `src/trigger/census_fed_sos_schedules.ts` and `src/trigger/edgar_form_d.ts`:
+
+- `census-abs-pipelines` (`ops.census_abs_runs`, annual) — U.S. Census ABS & NES-D bulk pipe-delimited archives normalized to `naics_2022` and FIPS/CBSA.
+- `census-cbp-pipelines` (`ops.census_cbp_runs`, annual) — U.S. Census County & ZIP Business Patterns (`2021–2023`) normalized to `naics_2022`.
+- `fed-surveys-pipelines` (`ops.fed_survey_runs`, annual) — Federal Reserve SCF (`2010–2025` triennial extracts) & SBCS (`2024–2025` appendix tables).
+- `edgar-pipelines` (`ops.edgar_runs`, quarterly) — SEC EDGAR Form D private offerings (`sec_form_d` active; `sec_edgar` Form 4/XBRL remains disabled).
+- `ny-sos-corporations` (`ops.ny_sos_corporation_runs`, monthly), `co-sos-entities` (`ops.co_sos_entity_runs`, monthly), and `state-sos-open-pipelines` (`ops.state_sos_open_runs`, monthly) — Free programmatic SODA fetches for NY, CO, CT, OR, and TX business registries.
 
 ### Environmental, Safety, Licensing, Permit & Bankruptcy Pipelines
 

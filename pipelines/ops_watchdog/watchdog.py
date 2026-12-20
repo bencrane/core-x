@@ -153,6 +153,12 @@ IN_SCOPE_RUNS_TABLES = [
     "courtlistener_bankruptcy_runs",
     "warn_notice_runs",
     "municipal_permit_runs",
+    # Census ABS/NES-D, CBP/ZBP, Fed SCF/SBCS, EDGAR Form D & open-data SoS registries
+    "census_abs_runs",
+    "census_cbp_runs",
+    "fed_survey_runs",
+    "state_sos_open_runs",
+    "edgar_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.

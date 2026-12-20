@@ -836,7 +836,8 @@ def ingest_form_quarter(dataset: str, quarter: str | None = None,
 @app.function(
     secrets=[modal.Secret.from_name("r2-credentials"), modal.Secret.from_name("hqx-postgres")],
     timeout=60 * 60 * 3,
-    memory=8192,
+    memory=16384,
+    ephemeral_disk=524288,
     cpu=4.0,
 )
 def backfill_form(dataset: str, quarters: int = 4,
