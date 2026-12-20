@@ -33,7 +33,21 @@ doppler run -p core-x -c prd -- .venv/bin/python scripts/data_source_status.py -
 
 ## Domains
 
-The registry tracks **79** primary data sources organized strictly by source domain (`environmental`, `regulatory_labor`, `state_registries`, `financial`, `govcon`, `healthcare`, `sba_credit`, `entity_geo`, `macro_reference`, `ip_securities`, `derived_marts`) with declarative pipeline and ledger names (zero brand-specific naming).
+The registry tracks **89** primary data sources organized strictly by source domain (`commercial_real_estate`, `freight_hazmat`, `legal_judicial`, `environmental`, `regulatory_labor`, `state_registries`, `financial`, `govcon`, `healthcare`, `sba_credit`, `entity_geo`, `macro_reference`, `ip_securities`, `derived_marts`) with declarative pipeline and ledger names (zero brand-specific naming).
+
+### Commercial Real Estate, Banking Call Reports, Freight/Hazmat, Judicial & Legal-Spend Pipelines
+
+Deployed with Trigger.dev v4 schedules in `src/trigger/cre_freight_legal_schedules.ts`, `src/trigger/fmcsa_daily.ts`, and `src/trigger/fmcsa_monthly.ts`:
+
+- `fmcsa-pipelines` (`ops.fmcsa_feed_runs`, daily + monthly SMS) — 14 daily feeds (7 Phase-1 + active/pending insurance, rejected insurance, crashes, inspections, units/VINs, violations, citations) and 5 monthly SMS feeds.
+- `edgar-cmbs-pipelines` (`ops.edgar_cmbs_runs`, monthly/quarterly) — SEC Form ABS-EE CMBS loan/property XML disclosures and targeted REIT/CRE XBRL facts (`SIC 6798/6500-6552/6159/6199`; general `sec_edgar` remains disabled).
+- `hud-cre-pipelines` (`ops.hud_cre_runs`, monthly) — HUD insured & assisted multifamily properties, LIHTC tax-credit projects, REAC physical inspection scores, and CDFI Opportunity Zones.
+- `banking-call-reports-pipelines` (`ops.fdic_runs`, `ops.ncua_runs`, `ops.banking_cre_runs`, quarterly) — Automated upgrades for `fdic_bankfind` (REST API) and `ncua_credit_unions` (quarterly bulk ZIP + FS220/FS220A Call Report financials).
+- `cre-parcels-benchmarking-pipelines` (`ops.cre_parcels_runs`, monthly/quarterly) — NYC ACRIS deeds/mortgages/legals (`2018+`, derived 10-digit `bbl`), Cook County parcels/valuations/sales, municipal energy benchmarking (NYC LL84, Chicago, Seattle, Boston BERDO), and FEMA NRI v1.20.
+- `freight-hazmat-pipelines` (`ops.freight_hazmat_runs`, monthly) — PHMSA Form 5800.1 hazmat incidents, DOT CFS hazmat shipments, FHWA FAF5 freight flows (`2018–2024`), NHTSA safety recalls, and TX motor fuel transporters.
+- `courts-judicial-pipelines` (`ops.courts_judicial_runs`, quarterly) — FJC Integrated Database (`10.3M+` federal cases) and CourtListener courts, judges, positions, and financial disclosures.
+- `admin-tribunals-pipelines` (`ops.admin_tribunals_runs`, weekly) — NLRB cases/counsel participants, DOL WHD enforcement, CFPB consumer complaints, HHS OCR HIPAA breaches, and CA/WA AG data breach notices.
+- `legal-spend-rosters-pipelines` (`ops.legal_spend_runs`, monthly) — DOJ FARA bulk filings, IRS EO BMF + Form 990/990-PF extracts, DOL OLMS LM-2 filings/disbursements, NYS attorney registry, and Senate LDA (`≥$100K`) filings.
 
 ### Census Surveys, Federal Reserve Surveys, SEC Form D & Open-Data SoS Pipelines
 

@@ -159,6 +159,17 @@ IN_SCOPE_RUNS_TABLES = [
     "fed_survey_runs",
     "state_sos_open_runs",
     "edgar_runs",
+    # Commercial real estate, banking, freight/hazmat, judicial, tribunals & legal-spend ingestions
+    "edgar_cmbs_runs",
+    "hud_cre_runs",
+    "banking_cre_runs",
+    "fdic_runs",
+    "ncua_runs",
+    "cre_parcels_runs",
+    "freight_hazmat_runs",
+    "courts_judicial_runs",
+    "admin_tribunals_runs",
+    "legal_spend_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
@@ -275,7 +286,9 @@ def _check_error_rows(cur, error_window_hours: int) -> list[str]:
         SELECT c.table_name,
                bool_or(c.column_name = 'recorded_at')  AS has_recorded,
                bool_or(c.column_name = 'completed_at') AS has_completed,
-               bool_or(c.column_name = 'status')       AS has_status
+               bool_or(c.column_name = 'status')       AS has_status,
+               bool_or(c.column_name = 'dataset')      AS has_dataset,
+               bool_or(c.column_name = 'feed')         AS has_feed
         FROM information_schema.columns c
         WHERE c.table_schema = 'ops' AND c.table_name = ANY(%s)
         GROUP BY c.table_name
@@ -283,20 +296,39 @@ def _check_error_rows(cur, error_window_hours: int) -> list[str]:
         (IN_SCOPE_RUNS_TABLES,),
     )
     findings = []
-    for table, has_recorded, has_completed, has_status in cur.fetchall():
+    for table, has_recorded, has_completed, has_status, has_dataset, has_feed in cur.fetchall():
         if not has_status or not (has_recorded or has_completed):
             continue
         ts_col = "recorded_at" if has_recorded else "completed_at"
-        cur.execute(
-            f"""
-            SELECT status, count(*), max({ts_col})::text
-            FROM ops."{table}"
-            WHERE status ~* %s
-              AND {ts_col} >= now() - make_interval(hours => %s)
-            GROUP BY status
-            """,
-            (FAILURE_STATUS_REGEX, error_window_hours),
-        )
+        key_col = "dataset" if has_dataset else ("feed" if has_feed else None)
+        if key_col:
+            cur.execute(
+                f"""
+                SELECT e.status, count(*), max(e.{ts_col})::text
+                FROM ops."{table}" e
+                WHERE e.status ~* %s
+                  AND e.{ts_col} >= now() - make_interval(hours => %s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ops."{table}" s
+                      WHERE s."{key_col}" = e."{key_col}"
+                        AND lower(s.status) IN ('success', 'ok', 'completed')
+                        AND s.{ts_col} > e.{ts_col}
+                  )
+                GROUP BY e.status
+                """,
+                (FAILURE_STATUS_REGEX, error_window_hours),
+            )
+        else:
+            cur.execute(
+                f"""
+                SELECT status, count(*), max({ts_col})::text
+                FROM ops."{table}"
+                WHERE status ~* %s
+                  AND {ts_col} >= now() - make_interval(hours => %s)
+                GROUP BY status
+                """,
+                (FAILURE_STATUS_REGEX, error_window_hours),
+            )
         for status, n, latest in cur.fetchall():
             findings.append(
                 f"ERROR ROWS: ops.{table} has {n} '{status}' row(s) in the last "
@@ -341,7 +373,7 @@ def _check_cadence(cur) -> list[str]:
         )
         if not ts_col or "status" not in cols:
             continue
-        where_sql = f"({where_clause})" if where_clause else "TRUE"
+        where_sql = f"({where_clause.replace('%', '%%')})" if where_clause else "TRUE"
         cur.execute(
             f"""
             SELECT max({ts_col})::text
