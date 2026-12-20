@@ -1,9 +1,11 @@
 import { schedules, wait, logger } from "@trigger.dev/sdk";
 
 /**
- * Control plane — Universal Cleanup scheduled Modal ingestions.
+ * Control plane — scheduled Modal ingestions for federal/state environmental,
+ * OSHA bulk, specialty contractor licensing, WARN Act, municipal permit/solicitation,
+ * and CourtListener bankruptcy court feeds.
  *
- * Uses the exact same Trigger.dev v4 durable waitpoint pattern as fmcsa_daily.ts:
+ * Uses Trigger.dev v4 durable waitpoints:
  *   1. Mint a waitpoint token per Modal function,
  *   2. POST the Universal Dispatcher with app_name + function_name + trigger_callback_url,
  *   3. Suspend on wait.forToken (zero compute, immune to HTTP timeouts).
@@ -59,7 +61,7 @@ async function dispatchAndCollect(tag: string, specs: DispatchSpec[], timeout = 
       failures.push(`${label}: ${JSON.stringify(out.output)}`);
       continue;
     }
-    logger.info("universal cleanup job succeeded", { label, rows: out.output.rows });
+    logger.info("scheduled ingest job succeeded", { label, rows: out.output.rows });
   }
   if (failures.length > 0) {
     throw new Error(`${tag}: ${failures.length}/${specs.length} failed -> ${failures.join(" | ")}`);
@@ -77,15 +79,15 @@ export const nrcSpillsWeekly = schedules.task({
   },
 });
 
-export const epaCleanupMonthly = schedules.task({
-  id: "epa-cleanup-monthly",
+export const epaSitesMonthly = schedules.task({
+  id: "epa-sites-monthly",
   cron: { pattern: "0 8 2 * *", timezone: "UTC" },
   maxDuration: 5400,
   run: async () => {
-    await dispatchAndCollect("epa-cleanup-monthly", [
-      { app_name: "epa-cleanup-pipelines", function_name: "ingest_epa_superfund_and_brownfields" },
-      { app_name: "epa-cleanup-pipelines", function_name: "ingest_epa_lust_and_ust" },
-      { app_name: "epa-cleanup-pipelines", function_name: "refresh_echo_rcra_air_sewer" },
+    await dispatchAndCollect("epa-sites-monthly", [
+      { app_name: "epa-sites-pipelines", function_name: "ingest_epa_superfund_and_brownfields" },
+      { app_name: "epa-sites-pipelines", function_name: "ingest_epa_lust_and_ust" },
+      { app_name: "epa-sites-pipelines", function_name: "refresh_echo_rcra_air_sewer" },
     ]);
   },
 });
@@ -105,28 +107,49 @@ export const oshaBulkWeekly = schedules.task({
   },
 });
 
-export const stateCleanupDaily = schedules.task({
-  id: "state-cleanup-daily",
+export const stateEnvDaily = schedules.task({
+  id: "state-env-daily",
   cron: { pattern: "30 11 * * *", timezone: "UTC" },
   maxDuration: 5400,
   run: async () => {
-    await dispatchAndCollect("state-cleanup-daily", [
-      { app_name: "state-cleanup-pipelines", function_name: "ingest_state_spills" },
-      { app_name: "state-cleanup-pipelines", function_name: "ingest_state_remediation_sites" },
-      { app_name: "state-cleanup-pipelines", function_name: "ingest_remediation_contractors" },
+    await dispatchAndCollect("state-env-daily", [
+      { app_name: "state-env-pipelines", function_name: "ingest_state_spills" },
+      { app_name: "state-env-pipelines", function_name: "ingest_state_remediation_sites" },
+      { app_name: "state-env-pipelines", function_name: "ingest_remediation_contractors" },
     ]);
   },
 });
 
-export const cleanupLeadingIndicatorsDaily = schedules.task({
-  id: "cleanup-leading-indicators-daily",
+export const warnNoticesDaily = schedules.task({
+  id: "warn-notices-daily",
   cron: { pattern: "0 12 * * *", timezone: "UTC" },
+  maxDuration: 3600,
+  run: async () => {
+    await dispatchAndCollect("warn-notices-daily", [
+      { app_name: "warn-notices-pipelines", function_name: "ingest_warn_notices" },
+    ]);
+  },
+});
+
+export const municipalPermitsDaily = schedules.task({
+  id: "municipal-permits-daily",
+  cron: { pattern: "15 12 * * *", timezone: "UTC" },
   maxDuration: 5400,
   run: async () => {
-    await dispatchAndCollect("cleanup-leading-indicators-daily", [
-      { app_name: "cleanup-leading-indicators", function_name: "ingest_warn_notices" },
-      { app_name: "cleanup-leading-indicators", function_name: "ingest_municipal_cleanup_permits" },
-      { app_name: "cleanup-leading-indicators", function_name: "ingest_cleanup_procurement_opps" },
+    await dispatchAndCollect("municipal-permits-daily", [
+      { app_name: "municipal-permits-pipelines", function_name: "ingest_municipal_env_demo_permits" },
+      { app_name: "municipal-permits-pipelines", function_name: "ingest_env_remediation_solicitations" },
+    ]);
+  },
+});
+
+export const courtlistenerBankruptcyMonthly = schedules.task({
+  id: "courtlistener-bankruptcy-monthly",
+  cron: { pattern: "0 9 5 * *", timezone: "UTC" },
+  maxDuration: 5400,
+  run: async () => {
+    await dispatchAndCollect("courtlistener-bankruptcy-monthly", [
+      { app_name: "courtlistener-bankruptcy-pipelines", function_name: "ingest_us_bankruptcy_dockets" },
     ]);
   },
 });

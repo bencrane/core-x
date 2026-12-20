@@ -1,6 +1,5 @@
-"""Modal pipeline — Full DOL/OSHA enforcement bulk archive, Severe Injury Reports (SIR),
-and Establishment-Specific Injury & Illness Data (ITA 300A + Case Details) for Universal Cleanup
-risk underwriting & hazmat exposure signals.
+"""Modal pipeline — DOL/OSHA enforcement bulk archive, Severe Injury Reports (SIR),
+and Injury Tracking Application (ITA 300A + Case Details).
 """
 
 from __future__ import annotations
@@ -14,11 +13,11 @@ import zipfile
 import modal
 
 from core.name_norm import name_norm
-from pipelines.universal_cleanup._common import (
+from pipelines._shared.public_ingest_common import (
     ACTIVE_BASE,
     BROWSER_UA,
     MODAL_SECRETS,
-    build_cleanup_image,
+    build_ingest_image,
     download_to_file,
     ledger_finish,
     ledger_start,
@@ -35,7 +34,7 @@ HAZMAT_STD_REGEX = (
     r"^(19100120|19100134|19100146|19101[0-4][0-9]{2}|19260062|19260065|19261101|19151001)"
 )
 
-app = modal.App("osha-bulk-pipelines", image=build_cleanup_image())
+app = modal.App("osha-bulk-pipelines", image=build_ingest_image(local_packages=("pipelines.osha",)))
 
 
 def _extract_all_csvs(zip_path: str, out_dir: str) -> list[str]:
@@ -362,7 +361,7 @@ def ingest_osha_ita(trigger_callback_url: str | None = None) -> dict:
     try:
         con = _new_con(stage)
 
-        # 1. ITA 300A Summary (2024 + 2025/2026) with computed TRIR & DART rates for underwriting
+        # 1. ITA 300A Summary (2024 + 2025/2026) with computed TRIR & DART rates
         ds_name = "osha_ita_300a_summaries"
         uri = ACTIVE_BASE + ds_name + "/"
         rid = ledger_start(LEDGER_TABLE, FEED, ds_name, uri)

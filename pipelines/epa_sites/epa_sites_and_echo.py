@@ -12,11 +12,11 @@ import zipfile
 import modal
 
 from core.name_norm import name_norm
-from pipelines.universal_cleanup._common import (
+from pipelines._shared.public_ingest_common import (
     ACTIVE_BASE,
     BUCKET,
     MODAL_SECRETS,
-    build_cleanup_image,
+    build_ingest_image,
     download_to_file,
     fetch_arcgis_layer_jsonl,
     ledger_finish,
@@ -28,13 +28,13 @@ from pipelines.universal_cleanup._common import (
     utc_watermark,
 )
 
-FEED = "epa_cleanup"
-LEDGER_TABLE = "epa_cleanup_runs"
+FEED = "epa_sites"
+LEDGER_TABLE = "epa_site_runs"
 
 EPA_ARCGIS = "https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services"
 ECHO_DL_BASE = "https://echo.epa.gov/files/echodownloads"
 
-app = modal.App("epa-cleanup-pipelines", image=build_cleanup_image())
+app = modal.App("epa-sites-pipelines", image=build_ingest_image(local_packages=("pipelines.epa_sites",)))
 
 
 def _load_jsonl_varchar(con, path: str, tbl: str) -> list[str]:

@@ -18,10 +18,10 @@ import tempfile
 import modal
 
 from core.name_norm import name_norm
-from pipelines.universal_cleanup._common import (
+from pipelines._shared.public_ingest_common import (
     ACTIVE_BASE,
     MODAL_SECRETS,
-    build_cleanup_image,
+    build_ingest_image,
     download_to_file,
     ledger_finish,
     ledger_start,
@@ -35,7 +35,7 @@ FEED = "nrc_spills"
 LEDGER_TABLE = "nrc_spill_runs"
 NRC_BASE = "https://nrc.uscg.mil/FOIAFiles"
 
-app = modal.App("nrc-spills-pipelines", image=build_cleanup_image())
+app = modal.App("nrc-spills-pipelines", image=build_ingest_image(local_packages=("pipelines.nrc",)))
 
 
 def _arrow_stringify(tbl, calendar_year: str):

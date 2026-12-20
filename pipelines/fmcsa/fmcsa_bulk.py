@@ -114,25 +114,37 @@ MAX_BYTES_PER_FILE = 90 * 1024**3
 # feeds, ``file_docket_idx`` / ``file_usdot_idx`` are positional key indices
 # (None → that key absent). Asset KIND is resolved at runtime from metadata.
 FEEDS: dict[str, dict] = {
-    "carrier":    {"view_id": "6qg9-x4f8", "name": "Carrier",             "cadence": "daily", "heavy": False, "file_docket_idx": 0, "file_usdot_idx": 1},
-    "census":     {"view_id": "az4n-8mr2", "name": "Company Census File", "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number"},
-    "auth_hist":  {"view_id": "sn3k-dnx7", "name": "AuthHist",            "cadence": "daily", "heavy": False, "file_docket_idx": 0, "file_usdot_idx": 1},
-    "revocation": {"view_id": "pivg-szje", "name": "Revocation",          "cadence": "daily", "heavy": False, "file_docket_idx": 0, "file_usdot_idx": 1},
-    "insurance":  {"view_id": "mzmm-6xep", "name": "Insur",               "cadence": "daily", "heavy": False, "file_docket_idx": 0, "file_usdot_idx": None},
-    "boc3":       {"view_id": "fb8g-ngam", "name": "BOC3",                "cadence": "daily", "heavy": False, "file_docket_idx": 0, "file_usdot_idx": 1},
-    "oos":        {"view_id": "p2mt-9ige", "name": "Out of Service",      "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number"},
+    "carrier":    {"view_id": "6eyk-hxee", "name": "Carrier - All With History",    "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
+    "census":     {"view_id": "az4n-8mr2", "name": "Company Census File",           "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": None},
+    "auth_hist":  {"view_id": "9mw4-x3tu", "name": "AuthHist - All With History",   "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
+    "revocation": {"view_id": "sa6p-acbp", "name": "Revocation - All With History", "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
+    "insurance":  {"view_id": "ypjt-5ydn", "name": "Insur - All With History",      "cadence": "daily", "heavy": False, "tabular_dot_col": None,         "tabular_docket_col": "prefix_docket_number"},
+    "boc3":       {"view_id": "2emp-mxtb", "name": "BOC3 - All With History",       "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
+    "oos":        {"view_id": "p2mt-9ige", "name": "Out of Service Orders",         "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": None},
 }
 
 PHASE1_FEEDS = list(FEEDS.keys())
 
-image = modal.Image.debian_slim(python_version="3.12").pip_install(
-    "duckdb>=1.5,<2",        # >=1.5 guarantees to_arrow_table; <2 stays below the v2.0 break
-    "lancedb>=0.15",
-    "pylance>=0.19",         # provides `import lance`
-    "pyarrow>=17",
-    "boto3>=1.35",           # R2 landing upload/download + active-layer mirror
-    "requests>=2.32",        # DOT source fetch
-    "psycopg[binary]>=3.2",  # ops.* terminal state
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install(
+        "duckdb>=1.5,<2",        # >=1.5 guarantees fetch_record_batch; <2 stays below the v2.0 break
+        "lancedb>=0.15",
+        "pylance>=0.19",         # provides `import lance`
+        "pyarrow>=17",
+        "boto3>=1.35",           # R2 landing upload/download + active-layer mirror
+        "requests>=2.32",        # DOT source fetch
+        "psycopg[binary]>=3.2",  # ops.* terminal state
+    )
+    .env(
+        {
+            "TMPDIR": "/tmp",
+            "LANCE_MEM_POOL_SIZE": str(24 * 1024**3),
+            "LANCE_MAX_TEMP_DIRECTORY_SIZE": str(200 * 1024**3),
+            "AWS_RESPONSE_CHECKSUM_VALIDATION": "when_required",
+            "AWS_REQUEST_CHECKSUM_CALCULATION": "when_required",
+        }
+    )
 )
 
 # Domain-grouped app, isolated per ARCHITECTURE.md §3.
@@ -194,11 +206,12 @@ def _dataset_uri(feed: str) -> str:
 # Source resolution + fetch  (D-4: metadata-resolve → assetType branch)
 # --------------------------------------------------------------------------- #
 def _resolve_asset(view_id: str) -> dict:
-    """Resolve a data.transportation.gov dataset to a concrete download URL + kind.
+    """Resolve a data.transportation.gov dataset to a download specification + kind.
 
     ``file``/blob assets resolve to the blob (headerless positional .txt);
-    everything else is a tabular CSV export (header row). This is the 403-proof
-    path: we never hit the paginated SODA API."""
+    tabular datasets resolve to ``tabular_soda`` (/resource/{id}.csv pagination),
+    because DOT retired legacy /api/views/{id}/rows.csv?accessType=DOWNLOAD (HTTP 410).
+    """
     import requests
 
     r = requests.get(f"{BASE}/api/views/{view_id}.json", timeout=60)
@@ -208,8 +221,88 @@ def _resolve_asset(view_id: str) -> dict:
     if blob_id:
         return {"kind": "file", "url": f"{BASE}/api/views/{view_id}/files/{blob_id}",
                 "name": m.get("name"), "updated_at": m.get("rowsUpdatedAt")}
-    return {"kind": "tabular", "url": f"{BASE}/api/views/{view_id}/rows.csv?accessType=DOWNLOAD",
+    return {"kind": "tabular_soda", "view_id": view_id,
             "name": m.get("name"), "updated_at": m.get("rowsUpdatedAt")}
+
+
+def _download_soda_parallel(view_id: str, dest: str, page_size: int = 100_000, workers: int = 6) -> int:
+    """Download a Socrata tabular dataset via parallel SODA /resource/{id}.csv pages."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import tempfile
+    import time
+
+    import requests
+
+    cnt_resp = requests.get(
+        f"{BASE}/resource/{view_id}.json",
+        params={"$select": "count(*) as n"},
+        timeout=60,
+    )
+    cnt_resp.raise_for_status()
+    total_rows = int(cnt_resp.json()[0]["n"])
+    if total_rows == 0:
+        with open(dest, "wb"):
+            pass
+        return 0
+
+    offsets = list(range(0, total_rows, page_size))
+    print(f"[soda] {view_id}: {total_rows:,} rows across {len(offsets)} page(s) (page_size={page_size:,}, workers={workers})", flush=True)
+    chunk_dir = tempfile.mkdtemp(prefix=f"fmcsa_soda_{view_id}_")
+
+    def _fetch_page(idx: int, offset: int) -> tuple[int, str, int]:
+        chunk_path = os.path.join(chunk_dir, f"page_{idx:05d}.csv")
+        backoff = (3, 10, 25, 60)
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                url = f"{BASE}/resource/{view_id}.csv"
+                params = {"$order": ":id", "$limit": str(page_size), "$offset": str(offset)}
+                n_bytes = 0
+                with requests.get(url, params=params, stream=True, timeout=(30, 300)) as r:
+                    r.raise_for_status()
+                    with open(chunk_path, "wb") as f:
+                        for block in r.iter_content(chunk_size=1 << 20):
+                            if block:
+                                f.write(block)
+                                n_bytes += len(block)
+                return idx, chunk_path, n_bytes
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt < 3:
+                    wait = backoff[min(attempt, len(backoff) - 1)]
+                    print(f"WARN [soda] {view_id} offset={offset} attempt {attempt + 1}/4 failed: {exc}; retrying in {wait}s", flush=True)
+                    time.sleep(wait)
+        raise RuntimeError(f"SODA page failed for {view_id} offset={offset}: {last_exc}")
+
+    import shutil
+
+    try:
+        paths: dict[int, str] = {}
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_fetch_page, i, off) for i, off in enumerate(offsets)]
+            done_n = 0
+            for fut in as_completed(futs):
+                idx, cp, _nb = fut.result()
+                paths[idx] = cp
+                done_n += 1
+                if done_n % 10 == 0 or done_n == len(offsets):
+                    print(f"  [soda] {view_id}: {done_n}/{len(offsets)} pages downloaded", flush=True)
+
+        total_bytes = 0
+        with open(dest, "wb") as out_f:
+            for idx in range(len(offsets)):
+                cp = paths[idx]
+                with open(cp, "rb") as in_f:
+                    if idx > 0:
+                        in_f.readline()  # skip repeated CSV header
+                    for block in iter(lambda: in_f.read(4 << 20), b""):
+                        out_f.write(block)
+                        total_bytes += len(block)
+                os.unlink(cp)
+        print(f"[soda] {view_id}: assembled {dest} ({total_bytes / 1e6:.2f} MB)", flush=True)
+        return total_bytes
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
 
 
 def _download(url: str, dest: str, attempts: int = 5) -> int:
@@ -258,9 +351,9 @@ def _read_csv_clause(kind: str, path: str) -> str:
     def lit(s: str) -> str:
         return s.replace("'", "''")
 
-    if kind == "tabular":
+    if kind in ("tabular", "tabular_soda"):
         return (f"read_csv('{lit(path)}', all_varchar=true, header=true, "
-                f"normalize_names=true, sample_size=-1, ignore_errors=false)")
+                f"normalize_names=true, quote='\"', escape='\"', strict_mode=false, ignore_errors=true)")
     return (f"read_csv('{lit(path)}', all_varchar=true, header=false, "
             f"null_padding=true, sample_size=-1, ignore_errors=true)")
 
@@ -299,12 +392,15 @@ def _build_sql(feed: str, kind: str, scratch_path: str, snapshot_date: str,
     prov = _provenance_sql(feed, view_id, snapshot_date, source_updated_at)
     src = _read_csv_clause(kind, scratch_path)
 
-    if kind == "tabular":
-        dot_col = cfg.get("tabular_dot_col", "dot_number")
+    if kind in ("tabular", "tabular_soda"):
+        dot_col = cfg.get("tabular_dot_col")
+        docket_col = cfg.get("tabular_docket_col")
+        dot_expr = _dot_norm(dot_col) if dot_col else "CAST(NULL AS VARCHAR)"
+        docket_expr = f"nullif(trim({docket_col}), '')" if docket_col else "CAST(NULL AS VARCHAR)"
         return f"""
 SELECT
-    {_dot_norm(dot_col)} AS carrier_dot,
-    CAST(NULL AS VARCHAR) AS carrier_docket,
+    {dot_expr} AS carrier_dot,
+    {docket_expr} AS carrier_docket,
     *,
     {prov}
 FROM {src}
@@ -332,8 +428,13 @@ FROM {src}
 # --------------------------------------------------------------------------- #
 def _index_cols(feed: str, kind: str) -> list[str]:
     cfg = FEEDS[feed]
-    if kind == "tabular":
-        return ["carrier_dot"]
+    if kind in ("tabular", "tabular_soda"):
+        cols: list[str] = []
+        if cfg.get("tabular_dot_col"):
+            cols.append("carrier_dot")
+        if cfg.get("tabular_docket_col"):
+            cols.append("carrier_docket")
+        return cols
     return ["carrier_docket"] + (["carrier_dot"] if cfg.get("file_usdot_idx") is not None else [])
 
 
@@ -354,19 +455,32 @@ def _clear_r2_prefix(s3, bucket: str, key_prefix: str) -> int:
 
 
 def _upload_dir_to_r2(s3, local_dir: str, bucket: str, key_prefix: str) -> int:
-    count = 0
+    from concurrent.futures import ThreadPoolExecutor
+
+    data_files: list[tuple[str, str]] = []
+    manifest_files: list[tuple[str, str]] = []
     for root, _dirs, files in os.walk(local_dir):
         for fn in files:
             full = os.path.join(root, fn)
             rel = os.path.relpath(full, local_dir)
-            s3.upload_file(full, bucket, f"{key_prefix}/{rel}")
-            count += 1
-    return count
+            pair = (full, f"{key_prefix}/{rel}")
+            if rel.startswith("_versions/") or "/_versions/" in rel:
+                manifest_files.append(pair)
+            else:
+                data_files.append(pair)
+
+    def _put(item: tuple[str, str]) -> None:
+        s3.upload_file(item[0], bucket, item[1])
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        list(ex.map(_put, data_files))
+        list(ex.map(_put, manifest_files))
+    return len(data_files) + len(manifest_files)
 
 
 def _write_lance_staged(con, sql: str, feed: str, kind: str) -> int:
-    """Write the projection to a LOCAL Lance dataset (+ BTREE indexes), then mirror
-    the directory to R2 with boto3 (uniform multipart parts that R2 accepts).
+    """Stream the projection to a LOCAL Lance v2.1 dataset (+ BTREE indexes), then
+    mirror the directory to R2 with boto3 (uniform parts, _versions/ last).
     Overwrite semantics: the R2 active prefix is cleared first. Returns rows."""
     import shutil
 
@@ -375,16 +489,21 @@ def _write_lance_staged(con, sql: str, feed: str, kind: str) -> int:
     local_dir = os.path.join(LANCE_STAGE, feed)
     shutil.rmtree(local_dir, ignore_errors=True)
     os.makedirs(local_dir, exist_ok=True)
+    os.makedirs("/tmp/duck_spill", exist_ok=True)
+    con.execute("PRAGMA temp_directory='/tmp/duck_spill';")
 
-    table = con.sql(sql).to_arrow_table()
-    rows = table.num_rows
-
-    lance.write_dataset(table, local_dir, mode="overwrite",
-                        data_storage_version="2.0",
-                        max_rows_per_file=MAX_ROWS_PER_FILE,
-                        max_bytes_per_file=MAX_BYTES_PER_FILE)
+    reader = con.execute(sql).fetch_record_batch(100_000)
+    lance.write_dataset(
+        reader,
+        local_dir,
+        mode="overwrite",
+        data_storage_version="2.1",
+        max_rows_per_file=MAX_ROWS_PER_FILE,
+        max_bytes_per_file=MAX_BYTES_PER_FILE,
+    )
 
     ds = lance.dataset(local_dir)
+    rows = ds.count_rows()
     for col in _index_cols(feed, kind):
         try:
             ds.create_scalar_index(col, index_type="BTREE")
@@ -396,7 +515,7 @@ def _write_lance_staged(con, sql: str, feed: str, kind: str) -> int:
     bucket, key_prefix = _active_location(feed)
     cleared = _clear_r2_prefix(s3, bucket, key_prefix)
     uploaded = _upload_dir_to_r2(s3, local_dir, bucket, key_prefix)
-    print(f"R2 mirror {feed}: cleared {cleared} old objects, uploaded {uploaded} files → {key_prefix}/")
+    print(f"R2 mirror {feed}: cleared {cleared} old objects, uploaded {uploaded} files → {key_prefix}/ ({rows:,} rows)")
 
     shutil.rmtree(local_dir, ignore_errors=True)
     return rows
@@ -529,9 +648,12 @@ def _run_ingest(feed: str, snapshot_date: str | None,
         if src_updated:
             source_updated_at = dt.datetime.fromtimestamp(int(src_updated), dt.timezone.utc).isoformat()
 
-        ext = "csv" if kind == "tabular" else "txt"
+        ext = "csv" if kind in ("tabular", "tabular_soda") else "txt"
         scratch = os.path.join(SCRATCH_DIR, f"{feed}.{ext}")
-        bytes_landed = _download(asset["url"], scratch)
+        if kind == "tabular_soda":
+            bytes_landed = _download_soda_parallel(view_id, scratch)
+        else:
+            bytes_landed = _download(asset["url"], scratch)
 
         # Land raw bytes to R2 first (durable, byte-faithful provenance).
         s3 = _s3_client()
@@ -581,6 +703,7 @@ def _run_ingest(feed: str, snapshot_date: str | None,
     secrets=[modal.Secret.from_name("r2-credentials"), modal.Secret.from_name("hqx-postgres")],
     timeout=60 * 60,
     memory=16384,
+    ephemeral_disk=524288,
     cpu=4.0,
 )
 def ingest_fmcsa_feed(feed: str, snapshot_date: str | None = None,
@@ -593,6 +716,7 @@ def ingest_fmcsa_feed(feed: str, snapshot_date: str | None = None,
     secrets=[modal.Secret.from_name("r2-credentials"), modal.Secret.from_name("hqx-postgres")],
     timeout=2 * 60 * 60,
     memory=32768,
+    ephemeral_disk=524288,
     cpu=8.0,
 )
 def ingest_fmcsa_feed_xl(feed: str, snapshot_date: str | None = None,
