@@ -525,5 +525,124 @@ def download_socrata_soda_csv(
     return total_rows
 
 
+def download_socrata_soda_parallel_csv(
+    domain: str,
+    view_id: str,
+    dest: str,
+    *,
+    page_size: int = 100_000,
+    workers: int = 6,
+    where: str | None = None,
+    timeout: tuple[int, int] = (30, 300),
+) -> tuple[int, int]:
+    """Download a large Socrata tabular dataset via parallel SODA /resource/<id>.csv pages.
+
+    Returns ``(total_rows_reported, total_bytes_written)``.
+    """
+    import concurrent.futures
+    import shutil
+    import tempfile
+
+    import requests
+
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    hdrs = {"User-Agent": BROWSER_UA}
+    app_token = os.environ.get("SOCRATA_APP_TOKEN")
+    if app_token:
+        hdrs["X-App-Token"] = app_token
+
+    cnt_params: dict[str, str] = {"$select": "count(*) as n"}
+    if where:
+        cnt_params["$where"] = where
+    cnt_resp = requests.get(
+        f"https://{domain}/resource/{view_id}.json",
+        params=cnt_params,
+        headers=hdrs,
+        timeout=60,
+    )
+    cnt_resp.raise_for_status()
+    total_rows = int(cnt_resp.json()[0]["n"])
+    if total_rows == 0:
+        with open(dest, "wb"):
+            pass
+        return 0, 0
+
+    offsets = list(range(0, total_rows, page_size))
+    print(
+        f"[soda] {domain}/{view_id}: {total_rows:,} rows across {len(offsets)} page(s) "
+        f"(page_size={page_size:,}, workers={workers})",
+        flush=True,
+    )
+    chunk_dir = tempfile.mkdtemp(prefix=f"soda_{view_id}_")
+    backoff = (3, 10, 25, 60)
+
+    def _fetch_page(idx: int, offset: int) -> tuple[int, str, int]:
+        chunk_path = os.path.join(chunk_dir, f"page_{idx:05d}.csv")
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                params: dict[str, str] = {
+                    "$order": ":id",
+                    "$limit": str(page_size),
+                    "$offset": str(offset),
+                }
+                if where:
+                    params["$where"] = where
+                n_bytes = 0
+                with requests.get(
+                    f"https://{domain}/resource/{view_id}.csv",
+                    params=params,
+                    headers=hdrs,
+                    stream=True,
+                    timeout=timeout,
+                ) as resp:
+                    resp.raise_for_status()
+                    with open(chunk_path, "wb") as fh:
+                        for block in resp.iter_content(chunk_size=1 << 20):
+                            if block:
+                                fh.write(block)
+                                n_bytes += len(block)
+                return idx, chunk_path, n_bytes
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt < 3:
+                    wait = backoff[min(attempt, len(backoff) - 1)]
+                    print(
+                        f"WARN [soda] {domain}/{view_id} offset={offset} "
+                        f"attempt {attempt + 1}/4 failed: {exc}; retrying in {wait}s",
+                        flush=True,
+                    )
+                    time.sleep(wait)
+        raise RuntimeError(f"SODA page failed for {domain}/{view_id} offset={offset}: {last_exc}")
+
+    try:
+        paths: dict[int, str] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_fetch_page, i, off) for i, off in enumerate(offsets)]
+            done_n = 0
+            for fut in concurrent.futures.as_completed(futs):
+                idx, cp, _nb = fut.result()
+                paths[idx] = cp
+                done_n += 1
+                if done_n % 10 == 0 or done_n == len(offsets):
+                    print(f"  [soda] {domain}/{view_id}: {done_n}/{len(offsets)} pages downloaded", flush=True)
+
+        total_bytes = 0
+        with open(dest, "wb") as out_fh:
+            for idx in range(len(offsets)):
+                cp = paths[idx]
+                with open(cp, "rb") as in_fh:
+                    if idx > 0:
+                        in_fh.readline()
+                    for block in iter(lambda: in_fh.read(4 << 20), b""):
+                        out_fh.write(block)
+                        total_bytes += len(block)
+                os.unlink(cp)
+        print(f"[soda] {domain}/{view_id}: assembled {dest} ({total_bytes / 1e6:.2f} MB)", flush=True)
+        return total_rows, total_bytes
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+
+
 def utc_watermark() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
