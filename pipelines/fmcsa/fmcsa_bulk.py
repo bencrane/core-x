@@ -114,6 +114,7 @@ MAX_BYTES_PER_FILE = 90 * 1024**3
 # feeds, ``file_docket_idx`` / ``file_usdot_idx`` are positional key indices
 # (None → that key absent). Asset KIND is resolved at runtime from metadata.
 FEEDS: dict[str, dict] = {
+    # Phase-1 daily feeds (7)
     "carrier":    {"view_id": "6eyk-hxee", "name": "Carrier - All With History",    "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
     "census":     {"view_id": "az4n-8mr2", "name": "Company Census File",           "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": None},
     "auth_hist":  {"view_id": "9mw4-x3tu", "name": "AuthHist - All With History",   "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
@@ -121,6 +122,20 @@ FEEDS: dict[str, dict] = {
     "insurance":  {"view_id": "ypjt-5ydn", "name": "Insur - All With History",      "cadence": "daily", "heavy": False, "tabular_dot_col": None,         "tabular_docket_col": "prefix_docket_number"},
     "boc3":       {"view_id": "2emp-mxtb", "name": "BOC3 - All With History",       "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
     "oos":        {"view_id": "p2mt-9ige", "name": "Out of Service Orders",         "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": None},
+    # Phase-2 daily feeds (7)
+    "act_pend_insur":        {"view_id": "qh9u-swkp", "name": "ActPendInsur - All With History",      "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
+    "rej_insur":             {"view_id": "96tg-4mhf", "name": "Rejected - All With History",          "cadence": "daily", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": "docket_number"},
+    "crash":                 {"view_id": "aayw-vxb3", "name": "Crash File",                           "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": None, "extra_btree": ["crash_id"]},
+    "inspections":           {"view_id": "fx4q-ay7w", "name": "Vehicle Inspection File",              "cadence": "daily", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": None, "extra_btree": ["inspection_id"]},
+    "inspection_units":      {"view_id": "wt8s-2hbx", "name": "Inspections Per Unit",                 "cadence": "daily", "heavy": True,  "tabular_dot_col": None,         "tabular_docket_col": None, "extra_btree": ["inspection_id"]},
+    "inspection_violations": {"view_id": "876r-jsdb", "name": "Vehicle Inspections and Violations",   "cadence": "daily", "heavy": True,  "tabular_dot_col": None,         "tabular_docket_col": None, "extra_btree": ["inspection_id"]},
+    "inspection_citations":  {"view_id": "qbt8-7vic", "name": "Inspections and Citations",            "cadence": "daily", "heavy": False, "tabular_dot_col": None,         "tabular_docket_col": None, "extra_btree": ["inspection_id"]},
+    # Phase-2 monthly SMS feeds (5)
+    "sms_crash":       {"view_id": "4wxs-vbns", "name": "SMS Input - Crash",      "cadence": "monthly", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": None},
+    "sms_inspection":  {"view_id": "rbkj-cgst", "name": "SMS Input - Inspection", "cadence": "monthly", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": None, "extra_btree": ["unique_id"]},
+    "sms_violation":   {"view_id": "8mt8-2mdr", "name": "SMS Input - Violation",  "cadence": "monthly", "heavy": True,  "tabular_dot_col": "dot_number", "tabular_docket_col": None, "extra_btree": ["unique_id"]},
+    "sms_ab_passprop": {"view_id": "4y6x-dmck", "name": "SMS AB PassProperty",    "cadence": "monthly", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": None},
+    "sms_c_passprop":  {"view_id": "h9zy-gjn8", "name": "SMS C PassProperty",     "cadence": "monthly", "heavy": False, "tabular_dot_col": "dot_number", "tabular_docket_col": None},
 }
 
 PHASE1_FEEDS = list(FEEDS.keys())
@@ -434,6 +449,9 @@ def _index_cols(feed: str, kind: str) -> list[str]:
             cols.append("carrier_dot")
         if cfg.get("tabular_docket_col"):
             cols.append("carrier_docket")
+        for extra in cfg.get("extra_btree", ()):
+            if extra and extra not in cols:
+                cols.append(extra)
         return cols
     return ["carrier_docket"] + (["carrier_dot"] if cfg.get("file_usdot_idx") is not None else [])
 
@@ -504,7 +522,11 @@ def _write_lance_staged(con, sql: str, feed: str, kind: str) -> int:
 
     ds = lance.dataset(local_dir)
     rows = ds.count_rows()
+    present_cols = set(ds.schema.names)
     for col in _index_cols(feed, kind):
+        if col not in present_cols:
+            print(f"WARN: BTREE index skipped on {feed}.{col} (column not present)")
+            continue
         try:
             ds.create_scalar_index(col, index_type="BTREE")
             print(f"Created BTREE index on {feed}.{col} (local)")

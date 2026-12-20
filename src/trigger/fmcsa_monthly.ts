@@ -26,17 +26,17 @@ interface IngestCallback {
 // and registered in pipelines/fmcsa/fmcsa_bulk.py (FEEDS). `fn` is size-routed
 // (>5M rows → ingest_fmcsa_feed_xl; SMS Input-Violation/Inspection are >5M).
 const MONTHLY_FEEDS: Array<{ feed: string; fn: string }> = [
-  // { feed: "sms_input_violation", fn: "ingest_fmcsa_feed_xl" },
-  // { feed: "sms_input_inspection", fn: "ingest_fmcsa_feed_xl" },
-  // { feed: "sms_input_census",     fn: "ingest_fmcsa_feed" },
-  // ...
+  { feed: "sms_crash", fn: "ingest_fmcsa_feed" },
+  { feed: "sms_inspection", fn: "ingest_fmcsa_feed_xl" },
+  { feed: "sms_violation", fn: "ingest_fmcsa_feed_xl" },
+  { feed: "sms_ab_passprop", fn: "ingest_fmcsa_feed" },
+  { feed: "sms_c_passprop", fn: "ingest_fmcsa_feed" },
 ];
 
 export const fmcsaMonthly = schedules.task({
   id: "fmcsa-monthly",
   // 16:00 UTC on the 6th — after FMCSA's monthly SMS publish settles.
-  // PARKED (Trigger free-plan 10-schedule cap, 2026-07-19): cron removed; restore to reinstate.
-  // cron: { pattern: "0 16 6 * *", timezone: "UTC" },
+  cron: { pattern: "0 16 6 * *", timezone: "UTC" },
   maxDuration: 10800,
   run: async (payload) => {
     const snapshotDate = payload.timestamp.toISOString().slice(0, 10);

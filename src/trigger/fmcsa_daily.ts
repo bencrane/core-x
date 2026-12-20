@@ -26,6 +26,7 @@ interface IngestCallback {
 // Phase-1 daily feeds. `fn` is the Modal function (size-routed per D-6: >5M rows
 // → the 32 GiB streaming `ingest_fmcsa_feed_xl`). All Phase-1 feeds are ≤5M.
 const DAILY_FEEDS: Array<{ feed: string; fn: string }> = [
+  // Phase-1 daily feeds (7)
   { feed: "carrier", fn: "ingest_fmcsa_feed" },
   { feed: "census", fn: "ingest_fmcsa_feed_xl" }, // heavy: 4.55M rows × 147 cols → 32 GiB streaming
   { feed: "auth_hist", fn: "ingest_fmcsa_feed_xl" }, // heavy: 4.94M rows → 32 GiB streaming
@@ -33,6 +34,14 @@ const DAILY_FEEDS: Array<{ feed: string; fn: string }> = [
   { feed: "insurance", fn: "ingest_fmcsa_feed" },
   { feed: "boc3", fn: "ingest_fmcsa_feed" },
   { feed: "oos", fn: "ingest_fmcsa_feed" },
+  // Phase-2 daily feeds (7)
+  { feed: "act_pend_insur", fn: "ingest_fmcsa_feed" },
+  { feed: "rej_insur", fn: "ingest_fmcsa_feed" },
+  { feed: "crash", fn: "ingest_fmcsa_feed_xl" },
+  { feed: "inspections", fn: "ingest_fmcsa_feed_xl" },
+  { feed: "inspection_units", fn: "ingest_fmcsa_feed_xl" },
+  { feed: "inspection_violations", fn: "ingest_fmcsa_feed_xl" },
+  { feed: "inspection_citations", fn: "ingest_fmcsa_feed" },
 ];
 
 export const fmcsaDaily = schedules.task({
