@@ -345,7 +345,7 @@ SOURCES: tuple[SourceDef, ...] = (
         "fmcsa-pipelines::ingest_fmcsa_feed_xl", "fmcsa_feed_runs", None,
         ("s3://data-sink/active/fmcsa/census/", "s3://data-sink/active/fmcsa/oos/"),
         "https://data.transportation.gov/",
-        "Primary DOT carrier census & OOS feeds (census_mail_ready derived excluded). Socrata HTTP 503 maintenance 2026-12-19; daily cron active.",
+        "7 DOT SODA tabular feeds: census (az4n-8mr2), oos (p2mt-9ige), carrier (6eyk-hxee), auth_hist (9mw4-x3tu), revocation (sa6p-acbp), insurance (ypjt-5ydn), boc3 (2emp-mxtb).",
     ),
     SourceDef(
         "epa_multimedia", "EPA ECHO / FRS Multi-Media", "regulatory_labor", True, "active primary regulatory source",
@@ -526,10 +526,10 @@ SOURCES: tuple[SourceDef, ...] = (
         "https://dos.fl.gov/sunbiz/other-services/data-downloads/",
         "Manual ZIP drop required in landing/fl_federal_tax_liens/.",
     ),
-    # --- Universal Cleanup Primary Sources ---
+    # --- Environmental, Safety, Licensing, Permit & Bankruptcy Primary Sources ---
     SourceDef(
-        "nrc_spills", "USCG National Response Center Spills", "universal_cleanup", True,
-        "active Universal Cleanup demand source",
+        "nrc_spills", "USCG National Response Center Spills", "environmental", True,
+        "active primary environmental source",
         "self_download", "weekly", 240, "0 7 * * 1", "nrc-spills-weekly",
         "nrc-spills-pipelines::ingest_nrc_spills", "nrc_spill_runs", "dataset = 'nrc_spill_reports'",
         (
@@ -543,10 +543,10 @@ SOURCES: tuple[SourceDef, ...] = (
         "USCG FOIA annual Excel workbooks (CY20-CY26) joined on SEQNOS.",
     ),
     SourceDef(
-        "epa_superfund_brownfields", "EPA Superfund (SEMS) & Brownfields (ACRES)", "universal_cleanup", True,
-        "active Universal Cleanup demand source",
-        "self_download", "monthly", 840, "0 8 2 * *", "epa-cleanup-monthly",
-        "epa-cleanup-pipelines::ingest_epa_superfund_and_brownfields", "epa_cleanup_runs", "dataset = 'epa_superfund_sites'",
+        "epa_superfund_brownfields", "EPA Superfund (SEMS) & Brownfields (ACRES)", "environmental", True,
+        "active primary environmental source",
+        "self_download", "monthly", 840, "0 8 2 * *", "epa-sites-monthly",
+        "epa-sites-pipelines::ingest_epa_superfund_and_brownfields", "epa_site_runs", "dataset = 'epa_superfund_sites'",
         (
             "s3://data-sink/active/epa_superfund_sites/",
             "s3://data-sink/active/epa_brownfield_sites/",
@@ -555,10 +555,10 @@ SOURCES: tuple[SourceDef, ...] = (
         "National SEMS (+ NPL flag) and ACRES Brownfields via EPA ArcGIS FeatureServer.",
     ),
     SourceDef(
-        "epa_lust_ust", "EPA 50-State LUST Releases & UST Facilities", "universal_cleanup", True,
-        "active Universal Cleanup demand source",
-        "self_download", "monthly", 840, "0 8 2 * *", "epa-cleanup-monthly",
-        "epa-cleanup-pipelines::ingest_epa_lust_and_ust", "epa_cleanup_runs", "dataset = 'epa_lust_releases'",
+        "epa_lust_ust", "EPA 50-State LUST Releases & UST Facilities", "environmental", True,
+        "active primary environmental source",
+        "self_download", "monthly", 840, "0 8 2 * *", "epa-sites-monthly",
+        "epa-sites-pipelines::ingest_epa_lust_and_ust", "epa_site_runs", "dataset = 'epa_lust_releases'",
         (
             "s3://data-sink/active/epa_lust_releases/",
             "s3://data-sink/active/epa_ust_facilities/",
@@ -567,8 +567,8 @@ SOURCES: tuple[SourceDef, ...] = (
         "50-state leaking underground storage tank (531K+) and facility (743K+) inventory.",
     ),
     SourceDef(
-        "osha_bulk_enforcement", "DOL / OSHA Bulk Enforcement Archive", "universal_cleanup", True,
-        "active Universal Cleanup demand + underwriting source",
+        "osha_bulk_enforcement", "DOL / OSHA Bulk Enforcement Archive", "regulatory_labor", True,
+        "active primary regulatory source",
         "self_download", "weekly", 240, "0 9 * * 0", "osha-bulk-weekly",
         "osha-bulk-pipelines::ingest_osha_inspections", "osha_bulk_runs", "dataset = 'osha_inspections'",
         (
@@ -581,9 +581,9 @@ SOURCES: tuple[SourceDef, ...] = (
         "Full historical inspections, violations (hazmat/abatement tagged), accidents + narratives, and injuries.",
     ),
     SourceDef(
-        "osha_sir_and_ita_underwriting", "OSHA Severe Injury Reports & ITA 300A/Case Detail", "universal_cleanup", True,
-        "active Universal Cleanup underwriting source",
-        "self_download", "monthly", 840, None, None,
+        "osha_sir_and_ita", "OSHA Severe Injury Reports & ITA 300A/Case Detail", "regulatory_labor", True,
+        "active primary regulatory source",
+        "self_download", "weekly", 240, "0 9 * * 0", "osha-bulk-weekly",
         "osha-bulk-pipelines::ingest_osha_ita", "osha_bulk_runs", "dataset = 'osha_ita_300a_summaries'",
         (
             "s3://data-sink/active/osha_severe_injury_reports/",
@@ -591,70 +591,70 @@ SOURCES: tuple[SourceDef, ...] = (
             "s3://data-sink/active/osha_ita_case_details/",
         ),
         "https://www.osha.gov/Establishment-Specific-Injury-and-Illness-Data",
-        "Establishment-level TRIR/DART underwriting rates + SIR hospitalization/amputation narratives.",
+        "Establishment-level ITA 300A/case detail (with TRIR/DART rates) and SIR hospitalization/amputation narratives.",
     ),
     SourceDef(
-        "state_spill_incidents", "State Spill Incident Databases (NY/TX/CT/CO)", "universal_cleanup", True,
-        "active Universal Cleanup demand source",
-        "self_download", "daily", 48, "30 11 * * *", "state-cleanup-daily",
-        "state-cleanup-pipelines::ingest_state_spills", "state_cleanup_runs", "dataset = 'state_spill_incidents'",
+        "state_spill_incidents", "State Spill Incident Databases (NY/TX/CT/CO)", "environmental", True,
+        "active primary state environmental source",
+        "self_download", "daily", 48, "30 11 * * *", "state-env-daily",
+        "state-env-pipelines::ingest_state_spills", "state_env_runs", "dataset = 'state_spill_incidents'",
         ("s3://data-sink/active/state_spill_incidents/",),
         "https://data.ny.gov/api/views/u44d-k5fk",
         "NYSDEC, TX TCEQ, CT DEEP, and CO OPS spills. CAPTCHA/WAF states (CA GeoTracker 403, NJ DataMiner, PA eFACTS) covered via EPA LUST/NRC.",
     ),
     SourceDef(
-        "state_remediation_sites", "State Remediation, Brownfield & Tank Sites", "universal_cleanup", True,
-        "active Universal Cleanup demand source",
-        "self_download", "daily", 48, "30 11 * * *", "state-cleanup-daily",
-        "state-cleanup-pipelines::ingest_state_remediation_sites", "state_cleanup_runs", "dataset = 'state_remediation_sites'",
+        "state_remediation_sites", "State Remediation, Brownfield & Tank Sites", "environmental", True,
+        "active primary state environmental source",
+        "self_download", "daily", 48, "30 11 * * *", "state-env-daily",
+        "state-env-pipelines::ingest_state_remediation_sites", "state_env_runs", "dataset = 'state_remediation_sites'",
         ("s3://data-sink/active/state_remediation_sites/",),
         "https://data.ny.gov/api/views/c6ci-rzpg",
         "NY, NYC OER, FL FDEP ArcGIS, TX TCEQ, CT, CO, DE, OR remediation/brownfield/tank registries.",
     ),
     SourceDef(
-        "remediation_contractors_registry", "Remediation & Hazmat Contractors Supply Registry", "universal_cleanup", True,
-        "active Universal Cleanup supply source",
-        "self_download", "daily", 48, "30 11 * * *", "state-cleanup-daily",
-        "state-cleanup-pipelines::ingest_remediation_contractors", "state_cleanup_runs", "dataset = 'remediation_contractors_registry'",
+        "remediation_contractors_registry", "Environmental, Abatement & Hazmat Contractor Licenses", "state_registries", True,
+        "active specialty licensing registry",
+        "self_download", "daily", 48, "30 11 * * *", "state-env-daily",
+        "state-env-pipelines::ingest_remediation_contractors", "state_env_runs", "dataset = 'remediation_contractors_registry'",
         ("s3://data-sink/active/remediation_contractors_registry/",),
         "https://data.texas.gov/api/views/7358-krk7",
-        "TX/NY/IL/DE/WA specialty boards unioned with 50-state CA CSLB, SAM.gov (562910/562112/238910), and FMCSA active hazmat carriers. Problematic boards skipped in favor of Exa/PDL enrichment.",
+        "TX/NY/IL/DE/WA specialty boards unioned with CA CSLB, SAM.gov (562910/562112/562211/562998/238910), and FMCSA active hazmat carriers.",
     ),
     SourceDef(
-        "us_bankruptcy_dockets", "US Bankruptcy Court Dockets (95 Courts, 2018+)", "universal_cleanup", True,
-        "active Universal Cleanup leading indicator",
-        "self_download", "monthly", 840, None, None,
-        "cleanup-leading-indicators::ingest_us_bankruptcy_dockets", "cleanup_leading_indicator_runs", "dataset = 'us_bankruptcy_dockets'",
+        "us_bankruptcy_dockets", "US Bankruptcy Court Dockets (CourtListener, 2018+)", "financial", True,
+        "active primary legal/financial source",
+        "self_download", "monthly", 840, "0 9 5 * *", "courtlistener-bankruptcy-monthly",
+        "courtlistener-bankruptcy-pipelines::ingest_us_bankruptcy_dockets", "courtlistener_bankruptcy_runs", "dataset = 'us_bankruptcy_dockets'",
         ("s3://data-sink/active/us_bankruptcy_dockets/",),
         "https://com-courtlistener-storage.s3-us-west-2.amazonaws.com/",
-        "CourtListener bulk dockets filtered to FB/FBP courts with commercial debtor flag & chapter.",
+        "CourtListener bulk dockets filtered to FB/FBP courts (2018-01-01 to current_date) with commercial debtor flag. Chapter omitted (absent from bulk export).",
     ),
     SourceDef(
-        "warn_layoff_notices", "State WARN Act Layoff Notices (TX/CA)", "universal_cleanup", True,
-        "active Universal Cleanup leading indicator",
-        "self_download", "daily", 48, "0 12 * * *", "cleanup-leading-indicators-daily",
-        "cleanup-leading-indicators::ingest_warn_notices", "cleanup_leading_indicator_runs", "dataset = 'warn_layoff_notices'",
+        "warn_layoff_notices", "State WARN Act Layoff Notices (TX/CA)", "regulatory_labor", True,
+        "active primary labor source",
+        "self_download", "daily", 48, "0 12 * * *", "warn-notices-daily",
+        "warn-notices-pipelines::ingest_warn_notices", "warn_notice_runs", "dataset = 'warn_layoff_notices'",
         ("s3://data-sink/active/warn_layoff_notices/",),
         "https://data.texas.gov/api/views/8w53-c4f6",
-        "TX TWC Socrata CSV + CA EDD daily XLSX report.",
+        "TX TWC Socrata CSV + CA EDD daily XLSX report (with R2 landing fallback).",
     ),
     SourceDef(
-        "municipal_cleanup_permits", "Municipal Demo, Asbestos & UST Permits", "universal_cleanup", True,
-        "active Universal Cleanup leading indicator",
-        "self_download", "daily", 48, "0 12 * * *", "cleanup-leading-indicators-daily",
-        "cleanup-leading-indicators::ingest_municipal_cleanup_permits", "cleanup_leading_indicator_runs", "dataset = 'municipal_cleanup_permits'",
-        ("s3://data-sink/active/municipal_cleanup_permits/",),
+        "municipal_env_demo_permits", "Municipal Demo, Asbestos & UST Permits", "state_registries", True,
+        "active municipal permit source",
+        "self_download", "daily", 48, "15 12 * * *", "municipal-permits-daily",
+        "municipal-permits-pipelines::ingest_municipal_env_demo_permits", "municipal_permit_runs", "dataset = 'municipal_env_demo_permits'",
+        ("s3://data-sink/active/municipal_env_demo_permits/",),
         "https://data.cityofnewyork.us/api/views/vq35-j9qm",
         "NYC, Chicago, Cook County, MO, Seattle, LA, Montgomery County MD, Austin, Cambridge.",
     ),
     SourceDef(
-        "cleanup_procurement_opportunities", "Federal & Municipal Cleanup RFPs/Awards", "universal_cleanup", True,
-        "active Universal Cleanup leading indicator",
-        "self_download", "daily", 48, "0 12 * * *", "cleanup-leading-indicators-daily",
-        "cleanup-leading-indicators::ingest_cleanup_procurement_opps", "cleanup_leading_indicator_runs", "dataset = 'cleanup_procurement_opportunities'",
-        ("s3://data-sink/active/cleanup_procurement_opportunities/",),
+        "env_remediation_solicitations", "Public Environmental, Abatement & Demolition Solicitations", "govcon", True,
+        "active public procurement source",
+        "self_download", "daily", 48, "15 12 * * *", "municipal-permits-daily",
+        "municipal-permits-pipelines::ingest_env_remediation_solicitations", "municipal_permit_runs", "dataset = 'env_remediation_solicitations'",
+        ("s3://data-sink/active/env_remediation_solicitations/",),
         "https://data.cityofnewyork.us/resource/dg92-zbpx.csv",
-        "SAM.gov active cleanup opps + NYC City Record Online + Montgomery MD solicitations.",
+        "SAM.gov active solicitations + NYC City Record Online + Montgomery MD (eeq6-nnwe via SODA).",
     ),
     # --- Explicitly Disabled / Skipped per Operator 2026-12-19 ---
     SourceDef(
@@ -1095,6 +1095,10 @@ def cmd_sync(conn, reset_decisions: bool = False) -> None:
                     ON CONFLICT (source_id) DO UPDATE SET
                         display_name = EXCLUDED.display_name,
                         domain = EXCLUDED.domain,
+                        status_reason = CASE
+                            WHEN ops.data_source_registry.toggled_by = 'operator' THEN ops.data_source_registry.status_reason
+                            ELSE EXCLUDED.status_reason
+                        END,
                         acquisition_mode = EXCLUDED.acquisition_mode,
                         expected_cadence = EXCLUDED.expected_cadence,
                         cadence_hours = EXCLUDED.cadence_hours,
@@ -1169,6 +1173,10 @@ def cmd_sync(conn, reset_decisions: bool = False) -> None:
                 """,
                 (last_ingested, watermark, last_status, last_expected, next_expected, freshness, sd.source_id),
             )
+        cur.execute(
+            "DELETE FROM ops.data_source_registry WHERE NOT (source_id = ANY(%s))",
+            ([s.source_id for s in SOURCES],),
+        )
     conn.commit()
     n = _mirror_to_lance(conn, s3)
     print(f"Synced {n} data sources -> ops.data_source_registry & {REGISTRY_URI}")

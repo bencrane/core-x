@@ -1,5 +1,5 @@
 """Modal pipeline — State spill incident databases, state remediation/brownfield/UST registries,
-and unified remediation/abatement/hazmat contractor supply registry (state boards + CSLB + SAM + FMCSA).
+and unified environmental, abatement, demolition, and hazmat contractor licensing registry (state boards + CSLB + SAM + FMCSA).
 """
 
 from __future__ import annotations
@@ -11,10 +11,10 @@ import tempfile
 import modal
 
 from core.name_norm import name_norm
-from pipelines.universal_cleanup._common import (
+from pipelines._shared.public_ingest_common import (
     ACTIVE_BASE,
     MODAL_SECRETS,
-    build_cleanup_image,
+    build_ingest_image,
     download_socrata_soda_csv,
     fetch_arcgis_layer_jsonl,
     ledger_finish,
@@ -26,10 +26,10 @@ from pipelines.universal_cleanup._common import (
     utc_watermark,
 )
 
-FEED = "state_cleanup"
-LEDGER_TABLE = "state_cleanup_runs"
+FEED = "state_env"
+LEDGER_TABLE = "state_env_runs"
 
-app = modal.App("state-cleanup-pipelines", image=build_cleanup_image())
+app = modal.App("state-env-pipelines", image=build_ingest_image(local_packages=("pipelines.state_env",)))
 
 
 def _pick_expr(cols: list[str], *candidates: str) -> str:
@@ -518,7 +518,7 @@ def ingest_remediation_contractors(trigger_callback_url: str | None = None) -> d
                 print(f"WARN [contractors] {tag} failed: {type(exc).__name__}: {exc}", flush=True)
                 counts[tag] = f"ERR:{type(exc).__name__}"
 
-        # B. 50-state R2 Lance supply anchors: CA CSLB, SAM.gov active remediation firms, FMCSA hazmat carriers
+        # B. 50-state R2 Lance licensing anchors: CA CSLB, SAM.gov active remediation firms, FMCSA hazmat carriers
         try:
             ds = lance.dataset("s3://data-sink/active/cslb_licenses/", storage_options=so)
             t = ds.scanner(
@@ -647,7 +647,7 @@ def ingest_remediation_contractors(trigger_callback_url: str | None = None) -> d
             counts["fmcsa_hm"] = f"ERR:{type(exc).__name__}"
 
         if not union_queries:
-            raise RuntimeError("No contractor supply datasets succeeded")
+            raise RuntimeError("No contractor licensing datasets succeeded")
 
         rows, idxs = publish_duckdb_query_to_lance(
             con,

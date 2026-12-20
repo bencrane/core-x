@@ -27,8 +27,8 @@ interface IngestCallback {
 // → the 32 GiB streaming `ingest_fmcsa_feed_xl`). All Phase-1 feeds are ≤5M.
 const DAILY_FEEDS: Array<{ feed: string; fn: string }> = [
   { feed: "carrier", fn: "ingest_fmcsa_feed" },
-  { feed: "census", fn: "ingest_fmcsa_feed_xl" }, // heavy: 4.4M rows × 147 cols → 32 GiB streaming
-  { feed: "auth_hist", fn: "ingest_fmcsa_feed" },
+  { feed: "census", fn: "ingest_fmcsa_feed_xl" }, // heavy: 4.55M rows × 147 cols → 32 GiB streaming
+  { feed: "auth_hist", fn: "ingest_fmcsa_feed_xl" }, // heavy: 4.94M rows → 32 GiB streaming
   { feed: "revocation", fn: "ingest_fmcsa_feed" },
   { feed: "insurance", fn: "ingest_fmcsa_feed" },
   { feed: "boc3", fn: "ingest_fmcsa_feed" },

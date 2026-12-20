@@ -1,4 +1,4 @@
-"""Shared Modal, R2/Lance v2.1, ArcGIS, HTTP, and ops-ledger helpers for Universal Cleanup."""
+"""Shared Gen-3 Lance v2.1, Socrata SODA, ArcGIS, HTTP, and ops-ledger helpers for public data ingestions."""
 
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ MODAL_SECRETS = [
 ]
 
 
-def build_cleanup_image(*, apt_packages: tuple[str, ...] = ()) -> modal.Image:
-    """Standard Gen-3 image for Universal Cleanup pipelines (NVMe spill-safe Lance v2.1)."""
+def build_ingest_image(*, local_packages: tuple[str, ...] = (), apt_packages: tuple[str, ...] = ()) -> modal.Image:
+    """Standard Gen-3 Modal image for public data ingestion pipelines (NVMe spill-safe Lance v2.1)."""
     img = modal.Image.debian_slim(python_version="3.12")
     if apt_packages:
         img = img.apt_install(*apt_packages)
@@ -56,7 +56,7 @@ def build_cleanup_image(*, apt_packages: tuple[str, ...] = ()) -> modal.Image:
                 "AWS_REQUEST_CHECKSUM_CALCULATION": "when_required",
             }
         )
-        .add_local_python_source("core", "pipelines.universal_cleanup")
+        .add_local_python_source("core", "pipelines._shared", *local_packages)
     )
 
 
