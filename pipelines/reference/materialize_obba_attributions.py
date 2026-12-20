@@ -110,11 +110,14 @@ def materialize(smoke: bool = False) -> dict:
         tafs_by_text.setdefault(text, set()).add(tafs)
         fy_by_text.setdefault(text, set()).add(int(fy))
 
+    # Build fallback map so superseded file_ids with identical footnote_text still match
     rows, rejected, recon_fail = [], [], []
     ingested_at = dt.datetime.now(dt.timezone.utc)
     seen_dedup, seen_line = set(), set()
     for f in verified:
         text = key_text.get(f["key"])
+        if text is None and f.get("footnote_text") in tafs_by_text:
+            text = f["footnote_text"]
         if text is None:
             continue
         tnorm = _t(text)

@@ -170,6 +170,13 @@ IN_SCOPE_RUNS_TABLES = [
     "courts_judicial_runs",
     "admin_tribunals_runs",
     "legal_spend_runs",
+    # Federal accounts/assistance, defense contracts/budget/OTA, patents, RF/aviation, energy/macro & credit/disputes
+    "usaspending_accounts_assistance_runs",
+    "dod_budget_contracts_runs",
+    "uspto_patents_runs",
+    "fcc_faa_hardware_runs",
+    "energy_industrial_macro_runs",
+    "govcon_credit_disputes_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
