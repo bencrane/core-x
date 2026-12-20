@@ -526,6 +526,44 @@ def build(programs: list[str], *, sleep: float, skip_fetch: bool, smoke: str | N
     return {"uri": target, "rows": back, "run_id": run_id, "raw_keys": raw_keys}
 
 
+def _record_dsbs_run(*, rows: int, program_counts: dict, dataset_uri: str, status: str,
+                     error: str | None, started_at, completed_at) -> None:
+    dsn = os.environ.get("HQX_DB_URL_POOLED")
+    if not dsn:
+        print("WARN: HQX_DB_URL_POOLED unset; skipping ops.sba_dsbs_runs write.", flush=True)
+        return
+    try:
+        import psycopg
+        from psycopg.types.json import Jsonb
+
+        with psycopg.connect(dsn, connect_timeout=15) as conn, conn.cursor() as cur:
+            cur.execute("""
+                CREATE SCHEMA IF NOT EXISTS ops;
+                CREATE TABLE IF NOT EXISTS ops.sba_dsbs_runs (
+                    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    started_at      timestamptz,
+                    completed_at    timestamptz,
+                    recorded_at     timestamptz NOT NULL DEFAULT now(),
+                    rows            bigint,
+                    program_counts  jsonb,
+                    dataset_uri     text,
+                    status          text NOT NULL,
+                    error           text
+                );
+            """)
+            cur.execute(
+                """
+                INSERT INTO ops.sba_dsbs_runs
+                    (started_at, completed_at, rows, program_counts, dataset_uri, status, error)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (started_at, completed_at, rows, Jsonb(program_counts), dataset_uri, status, error),
+            )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001 — ledger write is best-effort
+        print(f"WARN: ops.sba_dsbs_runs write failed: {exc}", flush=True)
+
+
 def verify() -> None:
     import duckdb
     import lance
@@ -578,4 +616,26 @@ if __name__ == "__main__":
         verify()
         sys.exit(0)
     progs = [p.strip() for p in args.programs.split(",") if p.strip()]
-    build(progs, sleep=args.inter_call_sleep, skip_fetch=args.skip_fetch, smoke=args.smoke)
+    started = dt.datetime.now(dt.timezone.utc)
+    try:
+        res = build(progs, sleep=args.inter_call_sleep, skip_fetch=args.skip_fetch, smoke=args.smoke)
+        _record_dsbs_run(
+            rows=int(res.get("rows", 0)),
+            program_counts={"programs": progs, "raw_keys": res.get("raw_keys", [])},
+            dataset_uri=res.get("uri", SERVING_URI),
+            status="success",
+            error=None,
+            started_at=started,
+            completed_at=dt.datetime.now(dt.timezone.utc),
+        )
+    except Exception as exc:
+        _record_dsbs_run(
+            rows=0,
+            program_counts={"programs": progs},
+            dataset_uri=SERVING_URI,
+            status="error",
+            error=str(exc),
+            started_at=started,
+            completed_at=dt.datetime.now(dt.timezone.utc),
+        )
+        raise

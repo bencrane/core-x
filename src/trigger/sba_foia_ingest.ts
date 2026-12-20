@@ -1,4 +1,4 @@
-import { task, wait, logger } from "@trigger.dev/sdk";
+import { schedules, task, wait, logger } from "@trigger.dev/sdk";
 
 /**
  * Control plane — SBA 7(a) & 504 FOIA loan-level bulk ingest.
@@ -60,7 +60,7 @@ export const sbaFoiaIngest = task({
   // child runs fan out in Modal.
   maxDuration: 7200,
   run: async (payload: { as_of?: string }) => {
-    const asOf = payload?.as_of ?? "260331";
+    const asOf = payload?.as_of ?? "auto";
     logger.info("SBA FOIA ingest starting", { as_of: asOf, programs: PROGRAMS });
 
     // Fan out one child run per program under a SINGLE batch waitpoint (a Promise.all
@@ -80,6 +80,30 @@ export const sbaFoiaIngest = task({
 
     const rows = results.reduce((acc, r) => acc + r.rows, 0);
     logger.info("SBA FOIA ingest complete", { rows, results });
+    return { as_of: asOf, rows, results };
+  },
+});
+
+// Quarterly automated schedule — 5th of Feb/May/Aug/Nov at 14:00 UTC (auto-discovers latest asof_YYMMDD).
+export const sbaFoiaQuarterly = schedules.task({
+  id: "sba-foia-quarterly",
+  cron: { pattern: "0 14 5 2,5,8,11 *", timezone: "UTC" },
+  maxDuration: 7200,
+  run: async () => {
+    const asOf = "auto";
+    logger.info("SBA FOIA quarterly ingest starting", { as_of: asOf, programs: PROGRAMS });
+    const { runs } = await sbaFoiaProgram.batchTriggerAndWait(
+      PROGRAMS.map((program) => ({ payload: { program, asOf } })),
+    );
+    const results: ProgramResult[] = [];
+    for (const run of runs) {
+      if (!run.ok) {
+        throw new Error(`sba-foia quarterly program run ${run.id} failed: ${JSON.stringify(run.error)}`);
+      }
+      results.push(run.output);
+    }
+    const rows = results.reduce((acc, r) => acc + r.rows, 0);
+    logger.info("SBA FOIA quarterly ingest complete", { rows, results });
     return { as_of: asOf, rows, results };
   },
 });

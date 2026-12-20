@@ -177,7 +177,7 @@ image = modal.Image.debian_slim(python_version="3.12").pip_install(
     # are the ceiling; the in-memory path uses the indexer container's RAM. See
     # lance-format/lance#2650.
     {"LANCE_BYPASS_SPILLING": "true"}
-)
+).add_local_python_source("core")
 
 app = modal.App("fec-contributions", image=image)
 
@@ -282,6 +282,8 @@ def _build_sql(csv_path: str, cycle_year: int, source_file: str) -> str:
         # DECIMAL over float to avoid money rounding.
         return f"TRY_CAST(nullif(trim(\"{src}\"), '') AS DECIMAL(14,2)) AS {dst}"
 
+    from core.name_norm import name_norm
+
     builders = {"str": strcol, "date": datecol, "amt": amtcol}
     projections = [builders[kind](src, dst) for src, dst, kind in _COLUMNS]
     cols_map = "{" + ", ".join(f"'{src}': 'VARCHAR'" for src, _, _ in _COLUMNS) + "}"
@@ -304,7 +306,9 @@ SELECT
     {projection_sql},
     CAST({int(cycle_year)} AS SMALLINT) AS cycle_year,
     '{lit(source_file)}' AS source_file,
-    now() AS ingested_at
+    now() AS ingested_at,
+    {name_norm('"EMPLOYER"')} AS employer_norm,
+    {name_norm('"NAME"')} AS name_norm
 FROM raw
 """
 

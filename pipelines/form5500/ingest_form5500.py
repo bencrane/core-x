@@ -195,6 +195,7 @@ def read_targets(manifest_bytes: bytes) -> dict[str, dict]:
         if stem in wanted and stem not in out:
             out[stem] = {
                 "data_file": data_file,
+                "data_url": (row.get("data_url") or "").strip(),
                 "layout_url": (row.get("secondary_url") or "").strip(),
                 "description": (row.get("description") or "").strip(),
             }
@@ -528,6 +529,73 @@ def render_report(results: list[dict], target: str, manifest_label: str,
     return "\n".join(L), all_ok
 
 
+def sync_upstream_zip(s3, data_file: str, data_url: str) -> bool:
+    """Download latest ZIP from askebsa.dol.gov to R2 landing when remote size differs."""
+    if not data_url:
+        return False
+    r2_key = LANDING_PREFIX + data_file
+    r2_size = None
+    try:
+        r2_size = s3.head_object(Bucket=BUCKET, Key=r2_key)["ContentLength"]
+    except Exception:
+        pass
+    try:
+        head = requests.head(data_url, timeout=30, allow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
+        up_size = int(head.headers["Content-Length"]) if head.status_code == 200 and "Content-Length" in head.headers else None
+    except Exception:
+        up_size = None
+    if up_size is not None and r2_size is not None and up_size == r2_size:
+        print(f"[sync] unchanged ({r2_size:,} B): {data_file}", file=sys.stderr)
+        return False
+    print(f"[sync] downloading {data_url} (r2={r2_size} -> up={up_size})", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="f5500_dl_") as tmp:
+        zpath = os.path.join(tmp, data_file)
+        with requests.get(data_url, stream=True, timeout=(30, 600), headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            with open(zpath, "wb") as fh:
+                for chunk in r.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        fh.write(chunk)
+        s3.upload_file(zpath, BUCKET, r2_key)
+    print(f"[sync] uploaded s3://{BUCKET}/{r2_key}", file=sys.stderr)
+    return True
+
+
+def _record_form5500_run(results: list[dict], all_ok: bool, started: dt.datetime) -> None:
+    dsn = os.environ.get("HQX_DB_URL_POOLED")
+    if not dsn:
+        return
+    try:
+        import psycopg
+        from psycopg.types.json import Jsonb
+
+        total_rows = sum(r.get("rows", 0) for r in results)
+        summary = {r["name"]: r["rows"] for r in results}
+        with psycopg.connect(dsn, connect_timeout=15) as conn, conn.cursor() as cur:
+            cur.execute("""
+                CREATE SCHEMA IF NOT EXISTS ops;
+                CREATE TABLE IF NOT EXISTS ops.form5500_runs (
+                    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    datasets     integer,
+                    total_rows   bigint,
+                    detail       jsonb,
+                    status       text NOT NULL,
+                    started_at   timestamptz,
+                    completed_at timestamptz NOT NULL DEFAULT now()
+                );
+            """)
+            cur.execute(
+                """
+                INSERT INTO ops.form5500_runs (datasets, total_rows, detail, status, started_at)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (len(results), total_rows, Jsonb(summary), "success" if all_ok else "error", started),
+            )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN: ops.form5500_runs write failed: {exc}", file=sys.stderr)
+
+
 # ── Entrypoint ───────────────────────────────────────────────────────────────────────────
 def main() -> int:
     ap = argparse.ArgumentParser(description="Targeted R2→R2 ingest of the DOL Form 5500 (2025) core.")
@@ -535,6 +603,7 @@ def main() -> int:
     ap.add_argument("--target", default=os.environ.get("FORM5500_TARGET", f"s3://{BUCKET}/active"),
                     help="dataset root: s3://data-sink/active (default, R2 SoR) or a local dir")
     ap.add_argument("--only", default=None, help="comma-separated dataset names (e.g. main,sch_h)")
+    ap.add_argument("--sync-upstream", action="store_true", help="Refresh landing ZIPs from askebsa.dol.gov when size changed")
     args = ap.parse_args()
 
     started = dt.datetime.now(dt.timezone.utc)
@@ -558,10 +627,13 @@ def main() -> int:
     results = []
     for spec in specs:
         merged = {**spec, **targets[spec["stem"]]}
+        if args.sync_upstream:
+            sync_upstream_zip(s3, merged["data_file"], merged.get("data_url", ""))
         results.append(verify(ingest_stem(s3, merged, args.target)))
         print("", file=sys.stderr)
 
     report, all_ok = render_report(results, args.target, manifest_label, started)
+    _record_form5500_run(results, all_ok, started)
     print(report)
     return 0 if all_ok else 1
 

@@ -29,22 +29,22 @@ image = modal.Image.debian_slim().pip_install("requests", "boto3")
 
 
 @app.function(image=image, timeout=900,
-              secrets=[modal.Secret.from_dict({
-                  "R2_ACCOUNT_ID": os.environ.get("R2_ACCOUNT_ID", ""),
-                  "R2_ENDPOINT": os.environ.get("R2_ENDPOINT", ""),
-                  "R2_ACCESS_KEY_ID": os.environ.get("R2_ACCESS_KEY_ID", ""),
-                  "R2_SECRET_ACCESS_KEY": os.environ.get("R2_SECRET_ACCESS_KEY", ""),
-              })])
+              secrets=[modal.Secret.from_name("r2-credentials")])
 def fetch_all() -> list[str]:
     import time
 
     import boto3
     import requests
 
-    endpoint = os.environ.get("R2_ENDPOINT") or f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+    endpoint = os.environ.get("R2_ENDPOINT")
+    if not endpoint and os.environ.get("R2_ACCOUNT_ID"):
+        endpoint = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+    if not endpoint:
+        raise RuntimeError("Set R2_ENDPOINT or R2_ACCOUNT_ID in r2-credentials secret")
     s3 = boto3.client("s3", endpoint_url=endpoint,
                       aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-                      aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+                      aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+                      region_name="auto")
     done = []
     for fn in FILES:
         resp = requests.get(BDS_DIR + fn, headers={"User-Agent": _UA}, timeout=300)

@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
@@ -496,9 +497,62 @@ def _read_cached(path: str, local_dir: str) -> bytes | None:
             return fh.read()
     body = _r2_get(_cache_key(path))
     if body is not None:
-        with open(lp, "wb") as fh:
-            fh.write(body)
+        tmp = f"{lp}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(body)
+            os.replace(tmp, lp)
+        except FileExistsError:
+            pass
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     return body
+
+
+def hydrate_local_cache(links: list[str], local_dir: str, *, workers: int = 32) -> None:
+    """Concurrently hydrate missing R2-cached JSON blobs into local_dir before parsing."""
+    todo = [
+        p for p in links
+        if not os.path.exists(os.path.join(local_dir, _cache_key(p).rsplit("/", 1)[-1]))
+    ]
+    if not todo:
+        return
+    print(f"[hydrate] {len(todo)} missing cached blobs -> {local_dir} (workers={workers})", flush=True)
+    t0 = time.monotonic()
+
+    def _fetch_one(path: str) -> bool:
+        key = _cache_key(path)
+        lp = os.path.join(local_dir, key.rsplit("/", 1)[-1])
+        if os.path.exists(lp):
+            return False
+        body = _r2_get(key)
+        if body is None:
+            return False
+        tmp = f"{lp}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(body)
+            os.replace(tmp, lp)
+            return True
+        except FileExistsError:
+            return False
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    fetched = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for ok in ex.map(_fetch_one, todo):
+            if ok:
+                fetched += 1
+    print(f"[hydrate] done: fetched={fetched}/{len(todo)} in {time.monotonic() - t0:.1f}s", flush=True)
 
 
 # ── phase 3: parse cached JSON → 3 Arrow tables → Lance ──────────────────────────────
@@ -955,6 +1009,7 @@ def main() -> None:
             notes = "circuit breaker second trip — crawl halted; re-run resumes from checkpoint"
             raise SystemExit(f"THROTTLED: {notes}")
 
+        hydrate_local_cache(links, local_dir)
         union = discover_union(links, local_dir)
         print(f"[discover] docs={union['n_docs']} sd_rows={union['sd_rows']} "
               f"sd_keys={len(union['sd_nonnull'])} fn_keys={len(union['fn_keys'])} "

@@ -86,11 +86,12 @@ MAX_ROWS_PER_FILE = 1048576
 MAX_BYTES_PER_FILE = 90 * 1024**3
 
 image = modal.Image.debian_slim(python_version="3.12").pip_install(
-    "duckdb>=1.1",
+    "duckdb>=1.5,<2",
     "lancedb>=0.15",
     "pylance>=0.19",
     "pyarrow>=17",
     "boto3>=1.35",
+    "requests>=2.32",
     "psycopg[binary]>=3.2",
 )
 
@@ -173,8 +174,8 @@ def _materialize_utf8(zf, member_name: str, out_path: str) -> str:
     import codecs
 
     chunk_size = 8 << 20
-    dec = codecs.getincrementaldecoder("utf-8")()
     enc = "utf-8"
+    dec = codecs.getincrementaldecoder("utf-8")()
     with zf.open(member_name) as fh:
         while True:
             chunk = fh.read(chunk_size)
@@ -185,7 +186,7 @@ def _materialize_utf8(zf, member_name: str, out_path: str) -> str:
                     enc = "cp1252"
                 break
             try:
-                dec.decode(chunk)
+                dec.decode(chunk, final=False)
             except UnicodeDecodeError:
                 enc = "cp1252"
                 break
@@ -195,7 +196,7 @@ def _materialize_utf8(zf, member_name: str, out_path: str) -> str:
             chunk = fh.read(chunk_size)
             if not chunk:
                 break
-            out.write(chunk if enc == "utf-8" else chunk.decode("cp1252").encode("utf-8"))
+            out.write(chunk if enc == "utf-8" else chunk.decode("cp1252", errors="replace").encode("utf-8"))
     return enc
 
 
@@ -418,6 +419,54 @@ def _post_callback(url, payload, attempts: int = 3) -> None:
     print(f"WARN: callback delivery failed after {attempts} attempts → {url}")
 
 
+SAM_LIST_URL = "https://sam.gov/api/prod/fileextractservices/v1/api/listfiles?random=1&domain=Entity%20Registration/Public%20V2&privacy=Public"
+SAM_DL_BASE = "https://sam.gov/api/prod/fileextractservices/v1/api/download/Entity%20Registration/Public%20V2/"
+
+
+def _sync_public_v2_monthly_from_sam(s3) -> list[str]:
+    """Discover and stream any new SAM_PUBLIC_UTF-8_MONTHLY_V2_*.ZIP from SAM's keyless
+    public fileextractservices API into R2 landing/entity_registrations_raw_public-v2/."""
+    import re
+    import requests
+    from botocore.exceptions import ClientError
+
+    resp = requests.get(SAM_LIST_URL, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+    resp.raise_for_status()
+    items = resp.json().get("_embedded", {}).get("customS3ObjectSummaryList", [])
+    synced: list[str] = []
+    for item in items:
+        fname = item.get("displayKey", "")
+        if not re.fullmatch(r"SAM_PUBLIC_UTF-8_MONTHLY_V2_\d{8}\.ZIP", fname):
+            continue
+        r2_key = f"landing/entity_registrations_raw_public-v2/{fname}"
+        try:
+            s3.head_object(Bucket=BUCKET, Key=r2_key)
+            print(f"[sam-sync] already landed: {r2_key}")
+            continue
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in ("404", "NoSuchKey", "NotFound", "403"):
+                raise
+        dl_url = f"{SAM_DL_BASE}{fname}?privacy=Public"
+        tmp_zip = os.path.join(SCRATCH_DIR, fname)
+        print(f"[sam-sync] downloading {dl_url} -> {r2_key}")
+        with requests.get(dl_url, stream=True, timeout=(30, 1200), headers={"User-Agent": "Mozilla/5.0"}) as dl:
+            dl.raise_for_status()
+            with open(tmp_zip, "wb") as out:
+                for chunk in dl.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        out.write(chunk)
+        s3.upload_file(tmp_zip, BUCKET, r2_key)
+        os.remove(tmp_zip)
+        synced.append(r2_key)
+        print(f"[sam-sync] uploaded {r2_key}")
+    return synced
+
+
+@app.function(secrets=[modal.Secret.from_name("r2-credentials")], timeout=1800)
+def sync_public_v2_to_landing() -> list[str]:
+    return _sync_public_v2_monthly_from_sam(_s3_client())
+
+
 @app.function(secrets=[modal.Secret.from_name("r2-credentials")], timeout=120)
 def select_backfill_keys() -> list[str]:
     return _dedup_keys(_list_landing_zip_keys())
@@ -431,7 +480,11 @@ def select_backfill_keys() -> list[str]:
     ephemeral_disk=524288,  # Modal's explicit floor (512 GiB); staging needs ~12 GiB
     max_containers=1,  # double-fire interleaves the destructive wipe+upload over the SoR prefix
 )
-def run_backfill(trigger_callback_url: str | None = None, only: str = "") -> dict:
+def run_backfill(
+    trigger_callback_url: str | None = None,
+    only: str = "",
+    sync_upstream: bool = True,
+) -> dict:
     """Stage every deduped landing extract into one LOCAL Lance dataset (append),
     BTREE-index the resolution keys, then publish to R2 via boto3. Each file's
     terminal state is recorded to ops.*; the run re-raises on the first failure."""
@@ -442,12 +495,18 @@ def run_backfill(trigger_callback_url: str | None = None, only: str = "") -> dic
     import duckdb
     import lance
 
+    shutil.rmtree(LOCAL_DATASET, ignore_errors=True)
+    s3 = _s3_client()
+    if sync_upstream:
+        try:
+            synced = _sync_public_v2_monthly_from_sam(s3)
+            print(f"[sam-sync] newly landed ZIPs: {synced}")
+        except Exception as exc:  # noqa: BLE001 — still rebuild from already-landed ZIPs if upstream hiccups
+            print(f"WARN: [sam-sync] upstream check failed: {exc}")
+
     keys = _dedup_keys(_list_landing_zip_keys())
     if only:
         keys = [k for k in keys if only in k]
-
-    shutil.rmtree(LOCAL_DATASET, ignore_errors=True)
-    s3 = _s3_client()
     per_file: list[dict] = []
     total_rows = 0
     final_status = "error"

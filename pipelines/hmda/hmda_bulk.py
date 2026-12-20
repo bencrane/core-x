@@ -115,12 +115,13 @@ LAR_SOURCES: dict[int, dict] = {
            "delim": ",", "era": "modern", "product": "snapshot_lar", "size": 624535331, "throttled": False},
     2024: {"url": f"{_FFIEC}/static-data/snapshot/2024/2024_public_lar_csv.zip",
            "delim": ",", "era": "modern", "product": "snapshot_lar", "size": 664242987, "throttled": False},
-    2025: {"url": f"{_FFIEC}/modified-lar/combined-mlar/2025/2025_combined_mlar_header.zip",
-           "delim": "|", "era": "mlar", "product": "combined_mlar", "size": 430121280, "throttled": False},
+    2025: {"url": f"{_FFIEC}/static-data/snapshot/2025/2025_public_lar_csv.zip",
+           "delim": ",", "era": "modern", "product": "snapshot_lar", "size": 737139477, "throttled": False},
 }
 
-# Panel sources. 2024/2025 fall back to the 2024 Transmittal Sheet (no panel published).
+# Panel sources. 2024/2025 fall back to their year's official Transmittal Sheet (no panel published).
 _TS_2024 = f"{_FFIEC}/static-data/snapshot/2024/2024_public_ts_csv.zip"
+_TS_2025 = f"{_FFIEC}/static-data/snapshot/2025/2025_public_ts_csv.zip"
 PANEL_SOURCES: dict[int, dict] = {
     2016: {"url": f"{_CFPB}/hmda-historic-institution-data/hmda_2016_panel.zip",
            "delim": ",", "era": "legacy", "product": "historic_panel", "size": 294811, "throttled": True},
@@ -139,7 +140,7 @@ PANEL_SOURCES: dict[int, dict] = {
     2023: {"url": f"{_FFIEC}/static-data/snapshot/2023/2023_public_panel_csv.zip",
            "delim": ",", "era": "modern", "product": "snapshot_panel", "size": 282414, "throttled": False},
     2024: {"url": _TS_2024, "delim": ",", "era": "ts", "product": "ts_2024", "size": 199079, "throttled": False},
-    2025: {"url": _TS_2024, "delim": ",", "era": "ts", "product": "ts_2024_fallback", "size": 199079, "throttled": False},
+    2025: {"url": _TS_2025, "delim": ",", "era": "ts", "product": "ts_2025", "size": 194185, "throttled": False},
 }
 
 LAR_YEARS = sorted(LAR_SOURCES)       # 2016..2025 ascending — append order

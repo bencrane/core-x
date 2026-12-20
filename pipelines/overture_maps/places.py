@@ -245,7 +245,16 @@ def _v2_schema_metadata(release_tag: str, snapshot_date: str, ingested_at_iso: s
     }
 
 
-def _build_sql(geom_expr: str) -> str:
+def _detect_categories_mode(con, read_glob: str) -> bool:
+    """Return True if release exposes `categories` STRUCT, False if `basic_category` (2026-12+)."""
+    cols = {
+        r[0].lower()
+        for r in con.execute("DESCRIBE SELECT * FROM read_parquet(?) LIMIT 0", [read_glob]).fetchall()
+    }
+    return "categories" in cols
+
+
+def _build_sql(geom_expr: str, has_categories_struct: bool = True) -> str:
     """100% of the transform → Overture Places v3 schema. Anonymous read_parquet
     over the resolved release → decode geometry ONCE (geo CTE) + US filter pushed
     to the scan → flatten ST_X/ST_Y + unpack addresses[1]/names/categories/taxonomy
@@ -255,6 +264,12 @@ def _build_sql(geom_expr: str) -> str:
     columns are demoted to Lance schema metadata by the caller, NOT projected. The
     WKB ``geometry`` never leaves the geo CTE. ``geom_expr`` is repo-controlled
     (probe output, not user input); only the read path is bound positionally (one ?)."""
+    cat_geo = "categories," if has_categories_struct else "basic_category,"
+    cat_flat = (
+        "nullif(trim(categories.primary), '')     AS category,     -- POI category slug"
+        if has_categories_struct
+        else "nullif(trim(basic_category), '')         AS category,     -- POI category slug (2026-12+)"
+    )
     return f"""
 WITH raw AS (
     SELECT * FROM read_parquet(?)
@@ -265,7 +280,7 @@ geo AS (
         {geom_expr} AS geom,        -- decode WKB→GEOMETRY once; never persisted
         addresses,
         names,
-        categories,
+        {cat_geo}
         taxonomy,
         websites,
         phones,
@@ -282,7 +297,7 @@ flat AS (
         nullif(trim(addresses[1].locality), '')  AS locality,     -- city / town (blocking key)
         nullif(trim(addresses[1].postcode), '')  AS postcode,     -- US ZIP / ZIP+4 (blocking key)
         nullif(trim(names.primary), '')          AS name,         -- entity-resolution key
-        nullif(trim(categories.primary), '')     AS category,     -- POI category slug
+        {cat_flat}
         nullif(trim(taxonomy.primary), '')       AS taxonomy,     -- richer category hierarchy leaf
         TRY_CAST(confidence AS DOUBLE)           AS confidence,    -- Overture 0..1 quality score
         {T.domain_sql('websites[1]')}            AS domain,        -- registrable domain (resolution key)
@@ -506,8 +521,9 @@ def ingest_overture_places(release: str | None = None,
             con.execute(f"SET s3_region='{OVERTURE_REGION}';")  # anonymous public read
 
             geom_expr = _detect_geometry_decode(con, read_glob)
-            print(f"  geometry decode: ST_X/ST_Y({geom_expr})")
-            sql = _build_sql(geom_expr)
+            has_cat = _detect_categories_mode(con, read_glob)
+            print(f"  geometry decode: ST_X/ST_Y({geom_expr}) | categories_struct={has_cat}")
+            sql = _build_sql(geom_expr, has_categories_struct=has_cat)
             params = [read_glob]  # only the read path is bound; dates → schema metadata
 
             try:
