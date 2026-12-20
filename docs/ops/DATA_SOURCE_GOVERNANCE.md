@@ -31,9 +31,24 @@ doppler run -p core-x -c prd -- .venv/bin/python scripts/data_source_status.py -
 doppler run -p core-x -c prd -- .venv/bin/python scripts/data_source_status.py --enable sec_form_adv --reason "re-enabled"
 ```
 
+## Domains
+
+The registry tracks **70** sources across federal, healthcare, entity/geo, regulatory/labor, financial, and Universal Cleanup domains.
+
+### `universal_cleanup` (12 sources)
+
+Net-new environmental/hazmat/remediation/demolition demand, supply, underwriting, and leading-indicator sources deployed across 5 Modal apps and Trigger.dev v4 Hobby schedules (`src/trigger/universal_cleanup_schedules.ts`):
+
+- `nrc-spills-pipelines` (`ops.nrc_spill_runs`, weekly) — USCG National Response Center spill reports, materials, mobile, rail, and vessel incidents.
+- `epa-cleanup-pipelines` (`ops.epa_cleanup_runs`, monthly) — EPA Superfund (`SEMS`/`NPL`), Brownfields (`ACRES`), 50-state `LUST`/`UST`, and refreshed ECHO `RCRAInfo`/`ICIS-Air`/sewer-overflow datasets.
+- `osha-bulk-pipelines` (`ops.osha_bulk_runs`, weekly) — DOL/OSHA full bulk inspections, violations, accidents/injuries, Severe Injury Reports (`SIR`), and `ITA` 300A/case-detail underwriting datasets.
+- `state-cleanup-pipelines` (`ops.state_cleanup_runs`, daily) — Multi-state spill logs, remediation/brownfield/tank registries, and the unified specialty contractor supply registry (state boards + CA CSLB + SAM.gov + FMCSA hazmat carriers).
+- `cleanup-leading-indicators` (`ops.cleanup_leading_indicator_runs`, daily) — CourtListener US Bankruptcy Court dockets, WARN Act notices, municipal demolition/asbestos/UST permits, and cleanup RFPs/solicitations.
+
 ## Watchdog Integration
 
 `pipelines/ops_watchdog/watchdog.py` reads `ops.data_source_registry` directly:
 - Active cadence checks run **only** for rows where `is_enabled = TRUE AND cron_expr IS NOT NULL`.
 - Disabled sources (`uspto_trademarks`, `sec_form_adv`, `sec_edgar`) never generate cadence-miss alerts.
 - Sidecar `/healthz` staleness checks are gated on `derived_marts_and_sidecars.is_enabled`.
+- Fleet-wide hung-ingest check (`_check_hung_ingests()`) scans all `IN_SCOPE_RUNS_TABLES` (including all 5 `ops.*_runs` Universal Cleanup ledgers) and alerts on any row stuck in `status = 'running'` for more than **90 minutes**.

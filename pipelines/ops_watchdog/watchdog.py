@@ -145,6 +145,12 @@ IN_SCOPE_RUNS_TABLES = [
     "epa_ingest_runs",
     "msha_ingest_runs",
     "omb_apportionment_ingest_runs",
+    # Universal Cleanup primary ingestions
+    "nrc_spill_runs",
+    "epa_cleanup_runs",
+    "osha_bulk_runs",
+    "state_cleanup_runs",
+    "cleanup_leading_indicator_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
