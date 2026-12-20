@@ -46,6 +46,8 @@ def build_ingest_image(*, local_packages: tuple[str, ...] = (), apt_packages: tu
             "requests>=2.32",
             "psycopg[binary]>=3.2",
             "fastexcel>=0.11",
+            "openpyxl>=3.1",
+            "curl_cffi>=0.7",
         )
         .env(
             {
@@ -273,6 +275,55 @@ def download_to_file(
             print(f"  download retry {attempt + 1}/{retries} {url[:90]}: {type(exc).__name__}: {exc}", flush=True)
             time.sleep(3 * (attempt + 1))
     raise RuntimeError(f"download failed after {retries} attempts: {url}: {last_exc}")
+
+
+def curl_download_to_file(
+    url: str,
+    dest: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: int = 300,
+    retries: int = 3,
+    allow_404: bool = False,
+) -> int | None:
+    """Stream HTTP GET to disk via curl_cffi (Chrome TLS impersonation) for WAF-protected .gov hosts."""
+    from curl_cffi import requests as creq
+
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        resp = None
+        try:
+            resp = creq.get(
+                url,
+                headers=headers or {},
+                impersonate="chrome",
+                stream=True,
+                allow_redirects=True,
+                timeout=timeout,
+            )
+            if allow_404 and resp.status_code == 404:
+                return None
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code} for {url}")
+            nbytes = 0
+            with open(dest, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+                        nbytes += len(chunk)
+            return nbytes
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            print(f"  curl download retry {attempt + 1}/{retries} {url[:90]}: {type(exc).__name__}: {exc}", flush=True)
+            time.sleep(3 * (attempt + 1))
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    raise RuntimeError(f"curl download failed after {retries} attempts: {url}: {last_exc}")
 
 
 def publish_duckdb_query_to_lance(
