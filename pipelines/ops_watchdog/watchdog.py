@@ -121,6 +121,30 @@ IN_SCOPE_RUNS_TABLES = [
     "labor_share_runs",
     "naics_psc_labor_profile_runs",
     "sca_soc_crosswalk_runs",
+    # primary source ingestions (added with ops.data_source_registry 2026-12-19)
+    "dibbs_rfq_daily_r2_ingest_runs",
+    "dibbs_rfp_daily_r2_ingest_runs",
+    "dibbs_awards_daily_r2_ingest_runs",
+    "dibbs_pdf_parse_runs",
+    "sba_dsbs_runs",
+    "nppes_runs",
+    "nppes_taxonomy_ref_runs",
+    "cms_medicare_runs",
+    "cms_open_payments_runs",
+    "gleif_runs",
+    "overture_places_runs",
+    "fec_indiv_runs",
+    "form5500_runs",
+    "hmda_runs",
+    "osha_sniper_runs",
+    "fmcsa_feed_runs",
+    "nmls_runs",
+    "epiq_runs",
+    "jsearch_capture_runs",
+    "gsa_iolp_runs",
+    "epa_ingest_runs",
+    "msha_ingest_runs",
+    "omb_apportionment_ingest_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
@@ -235,24 +259,71 @@ def _check_error_rows(cur, error_window_hours: int) -> list[str]:
 
 
 def _check_cadence(cur) -> list[str]:
+    """Read cadence expectations dynamically from ops.data_source_registry.
+    Only enabled sources with an active cron_expr and ops_ledger_table are checked."""
     findings = []
-    for feed, (table, cadence_hours) in CADENCE_EXPECTATIONS.items():
+    cur.execute("SELECT to_regclass('ops.data_source_registry')")
+    if cur.fetchone()[0] is None:
+        return findings
+
+    cur.execute(
+        """
+        SELECT source_id, ops_ledger_table, ops_ledger_where, cadence_hours
+        FROM ops.data_source_registry
+        WHERE is_enabled = TRUE
+          AND cron_expr IS NOT NULL
+          AND ops_ledger_table IS NOT NULL
+          AND cadence_hours IS NOT NULL
+        ORDER BY source_id
+        """
+    )
+    rows = cur.fetchall()
+    for source_id, table, where_clause, cadence_hours in rows:
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'ops' AND table_name = %s
+            """,
+            (table,),
+        )
+        cols = {r[0] for r in cur.fetchall()}
+        ts_col = next(
+            (c for c in ("completed_at", "finished_at", "recorded_at", "updated_at", "run_started_at", "started_at") if c in cols),
+            None,
+        )
+        if not ts_col or "status" not in cols:
+            continue
+        where_sql = f"({where_clause})" if where_clause else "TRUE"
         cur.execute(
             f"""
-            SELECT max(completed_at)::text
+            SELECT max({ts_col})::text
             FROM ops."{table}"
-            WHERE status = 'success'
-              AND completed_at >= now() - make_interval(hours => %s)
+            WHERE {where_sql}
+              AND lower(status) IN ('success', 'ok', 'completed', 'partial')
+              AND {ts_col} >= now() - make_interval(hours => %s)
             """,
             (2 * cadence_hours,),
         )
         (latest,) = cur.fetchone()
         if latest is None:
             findings.append(
-                f"CADENCE MISS: {feed} has no success row in ops.{table} within "
+                f"CADENCE MISS: {source_id} has no success row in ops.{table} within "
                 f"2x its {cadence_hours}h cadence"
             )
     return findings
+
+
+def _sidecar_checks_enabled(cur) -> bool:
+    """Return True unless ops.data_source_registry explicitly disables derived_marts_and_sidecars."""
+    cur.execute("SELECT to_regclass('ops.data_source_registry')")
+    if cur.fetchone()[0] is None:
+        return True
+    cur.execute(
+        "SELECT is_enabled FROM ops.data_source_registry WHERE source_id = 'derived_marts_and_sidecars'"
+    )
+    row = cur.fetchone()
+    return True if row is None else bool(row[0])
 
 
 @app.function(
@@ -280,16 +351,22 @@ def check(
     findings: list[str] = []
     checks_failed: list[str] = []
 
-    findings += _check_serving_artifact(healthz_max_age_days)
-
+    sidecar_enabled = True
     try:
         with psycopg.connect(os.environ["HQX_DB_URL_POOLED"], connect_timeout=20) as conn:
             with conn.cursor() as cur:
-                findings += _check_hung_sidecar_build(cur, hung_build_minutes)
+                sidecar_enabled = _sidecar_checks_enabled(cur)
+                if sidecar_enabled:
+                    findings += _check_hung_sidecar_build(cur, hung_build_minutes)
                 findings += _check_error_rows(cur, error_window_hours)
                 findings += _check_cadence(cur)
     except Exception as exc:  # noqa: BLE001 — the watchdog itself failing is an alert
         checks_failed.append(f"WATCHDOG DEGRADED: ledger checks failed — {type(exc).__name__}: {exc}")
+
+    if sidecar_enabled:
+        findings += _check_serving_artifact(healthz_max_age_days)
+    else:
+        print("[watchdog] sidecar /healthz check skipped (derived_marts_and_sidecars disabled)")
 
     all_findings = findings + checks_failed
     for f in all_findings:

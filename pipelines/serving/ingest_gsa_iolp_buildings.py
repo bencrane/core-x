@@ -258,7 +258,37 @@ def build() -> dict:
     back = ds.count_rows()
     assert back == rows, f"write-integrity gate: {back} != {rows}"
     print(f"WROTE {SERVING_URI} rows={back} cols={len(ds.schema)}")
+    _record_gsa_run("buildings", back, SERVING_URI, "success", None)
     return {"uri": SERVING_URI, "rows": back, "point_geoms": point_geoms}
+
+
+def _record_gsa_run(dataset: str, rows: int, uri: str, status: str, error: str | None) -> None:
+    dsn = os.environ.get("HQX_DB_URL_POOLED")
+    if not dsn:
+        return
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn, connect_timeout=15) as conn, conn.cursor() as cur:
+            cur.execute("""
+                CREATE SCHEMA IF NOT EXISTS ops;
+                CREATE TABLE IF NOT EXISTS ops.gsa_iolp_runs (
+                    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    dataset      text NOT NULL,
+                    rows         bigint,
+                    dataset_uri  text,
+                    status       text NOT NULL,
+                    error        text,
+                    completed_at timestamptz NOT NULL DEFAULT now()
+                );
+            """)
+            cur.execute(
+                "INSERT INTO ops.gsa_iolp_runs (dataset, rows, dataset_uri, status, error) VALUES (%s,%s,%s,%s,%s)",
+                (dataset, rows, uri, status, error),
+            )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN: ops.gsa_iolp_runs write failed: {exc}")
 
 
 def verify() -> None:

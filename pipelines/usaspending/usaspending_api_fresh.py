@@ -365,12 +365,18 @@ def run_backfill(days: int = 90, force: bool = False) -> dict:
     cpu=4.0,
     retries=modal.Retries(max_retries=5, backoff_coefficient=2.0, initial_delay=30.0),  # fresh IP/retry
 )
-def run_daily(days: int = 7, trigger_callback_url: str | None = None) -> dict:
-    """Trailing-window APPEND top-up. Pulls the past `days` (last_modified_date) of contract+IDV
-    transactions and APPENDS them (mode='append' — NEVER overwrites). Requires the table to exist
-    (daily only appends; first-create is backfill's job). Overlapping recent days are re-pulled on
-    purpose (publish lag) → harmless duplicate rows reconciled downstream. optimize_indices extends
-    BTREE over the new fragments. POSTs terminal metadata to trigger_callback_url on success."""
+def run_daily(
+    days: int = 7,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    trigger_callback_url: str | None = None,
+) -> dict:
+    """Trailing-window APPEND top-up. Pulls the past `days` (or explicit `start_date`/`end_date`)
+    of contract+IDV transactions and APPENDS them (mode='append' — NEVER overwrites). Requires the
+    table to exist (daily only appends; first-create is backfill's job). Overlapping recent days are
+    re-pulled on purpose (publish lag) → harmless duplicate rows reconciled downstream.
+    optimize_indices extends BTREE over the new fragments. POSTs terminal metadata to
+    trigger_callback_url in finally: so waitpoints never hang on failure."""
     import datetime as dt
 
     started_at = dt.datetime.now(dt.timezone.utc)
@@ -378,8 +384,12 @@ def run_daily(days: int = 7, trigger_callback_url: str | None = None) -> dict:
     if not _dataset_exists(so):
         raise RuntimeError(f"{FRESH_URI} does not exist — run backfill first (daily only appends).")
 
-    ws, we = _window(days)
-    print(f"[fresh-daily] last_modified_date ∈ [{ws} … {we}]  ({days}d APPEND, award_types={AWARD_TYPES})",
+    if start_date and end_date:
+        ws = dt.date.fromisoformat(start_date)
+        we = dt.date.fromisoformat(end_date)
+    else:
+        ws, we = _window(days)
+    print(f"[fresh-daily] last_modified_date ∈ [{ws} … {we}]  (APPEND, award_types={AWARD_TYPES})",
           flush=True)
 
     status, error, rows, cols, total, built = "error", None, 0, 0, 0, []
@@ -397,10 +407,6 @@ def run_daily(days: int = 7, trigger_callback_url: str | None = None) -> dict:
         import lance
         total = lance.dataset(FRESH_URI, storage_options=so).count_rows()
         status = "success"
-        _post_callback(trigger_callback_url,
-                       {"status": status, "rows": int(rows), "feed": FEED, "dataset_uri": FRESH_URI,
-                        "window_start": ws.isoformat(), "window_end": we.isoformat(),
-                        "table_rows_after": int(total), "run_mode": "daily"})
     except BaseException as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}" if str(exc) else f"{type(exc).__name__} (no message)"
         status = "error"
@@ -411,6 +417,10 @@ def run_daily(days: int = 7, trigger_callback_url: str | None = None) -> dict:
                     columns=int(cols), table_rows_after=int(total), api_calls=int(api_calls),
                     write_mode="append", indices_built=built, status=status, error=error,
                     started_at=started_at, completed_at=completed_at)
+        _post_callback(trigger_callback_url,
+                       {"status": status, "rows": int(rows), "feed": FEED, "dataset_uri": FRESH_URI,
+                        "window_start": ws.isoformat(), "window_end": we.isoformat(),
+                        "table_rows_after": int(total), "run_mode": "daily", "error": error})
 
     return {"feed": FEED, "run_mode": "daily", "window_start": ws.isoformat(),
             "window_end": we.isoformat(), "rows_written": int(rows), "columns": int(cols),

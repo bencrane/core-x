@@ -55,14 +55,16 @@ DATASET_URI = {
     "7a": os.environ.get("SBA_7A_LANCE_URI", "s3://data-sink/active/sba_7a/"),
 }
 
-# SBA CKAN package (resources are resolved at runtime so URLs/filenames stay fresh).
-CKAN_PACKAGE_SHOW = "https://data.sba.gov/api/3/action/package_show?id=7-a-504-foia"
+# SBA DKAN/DCAT catalog (CKAN package_show retired -> 404). Resources are resolved
+# dynamically at runtime so URLs and asof_YYMMDD stamps always stay fresh.
+SBA_DATA_JSON_URL = "https://data.sba.gov/data.json"
+SBA_DATASET_TITLE = "7(a) & 504 FOIA"
 # CSV resource name discriminator per program (case-insensitive substring).
 PROGRAM_NAME_MATCH = {"504": "foia - 504", "7a": "foia - 7(a)"}
 FEED = {"504": "sba_504", "7a": "sba_7a"}
 
 SCRATCH_DIR = "/tmp"
-AS_OF_DEFAULT = "260331"
+AS_OF_DEFAULT = "auto"
 _UA = "core-x/sba-foia (+https://data.sba.gov)"
 
 # Lance fragment sizing.
@@ -99,7 +101,9 @@ app = modal.App("sba-7a-504", image=image)
 # explicit and defensive (TRY_CAST/TRY_STRPTIME → NULL, never a hard parse error).
 # Source headers are lowercase; the date wire format is non-padded M/D/YYYY. The
 # 31-line core block is IDENTICAL in both programs. ───────────────────────────
-_CORE = """    TRY_STRPTIME(nullif(trim(asofdate), ''), '%-m/%-d/%Y')::DATE AS as_of_date,
+def _core_sql(has_subprogram: bool) -> str:
+    sub_expr = "nullif(trim(subprogram), '') AS subprogram," if has_subprogram else "CAST(NULL AS VARCHAR) AS subprogram,"
+    return f"""    COALESCE(TRY_CAST(nullif(trim(asofdate), '') AS DATE), TRY_STRPTIME(nullif(trim(asofdate), ''), '%-m/%-d/%Y')::DATE) AS as_of_date,
     upper(trim(program)) AS program,
     nullif(trim(locationid), '') AS location_id,
     nullif(trim(borrname), '') AS borr_name,
@@ -108,11 +112,11 @@ _CORE = """    TRY_STRPTIME(nullif(trim(asofdate), ''), '%-m/%-d/%Y')::DATE AS a
     nullif(trim(borrstate), '') AS borr_state,
     nullif(trim(borrzip), '') AS borr_zip,
     TRY_CAST(nullif(trim(grossapproval), '') AS DECIMAL(18,2)) AS gross_approval,
-    TRY_STRPTIME(nullif(trim(approvaldate), ''), '%-m/%-d/%Y')::DATE AS approval_date,
+    COALESCE(TRY_CAST(nullif(trim(approvaldate), '') AS DATE), TRY_STRPTIME(nullif(trim(approvaldate), ''), '%-m/%-d/%Y')::DATE) AS approval_date,
     TRY_CAST(nullif(trim(approvalfy), '') AS SMALLINT) AS approval_fy,
-    TRY_STRPTIME(nullif(trim(firstdisbursementdate), ''), '%-m/%-d/%Y')::DATE AS first_disbursement_date,
+    COALESCE(TRY_CAST(nullif(trim(firstdisbursementdate), '') AS DATE), TRY_STRPTIME(nullif(trim(firstdisbursementdate), ''), '%-m/%-d/%Y')::DATE) AS first_disbursement_date,
     nullif(trim(processingmethod), '') AS processing_method,
-    nullif(trim(subprogram), '') AS subprogram,
+    {sub_expr}
     TRY_CAST(nullif(trim(terminmonths), '') AS INTEGER) AS term_in_months,
     nullif(trim(naicscode), '') AS naics_code,
     nullif(CASE WHEN trim(naicsdescription) LIKE '"%"' THEN trim(both '"' FROM trim(naicsdescription)) ELSE trim(naicsdescription) END, '') AS naics_description,
@@ -125,8 +129,8 @@ _CORE = """    TRY_STRPTIME(nullif(trim(asofdate), ''), '%-m/%-d/%Y')::DATE AS a
     nullif(trim(businesstype), '') AS business_type,
     nullif(trim(businessage), '') AS business_age,
     nullif(trim(loanstatus), '') AS loan_status,
-    TRY_STRPTIME(nullif(trim(paidinfulldate), ''), '%-m/%-d/%Y')::DATE AS paid_in_full_date,
-    TRY_STRPTIME(nullif(trim(chargeoffdate), ''), '%-m/%-d/%Y')::DATE AS charge_off_date,
+    COALESCE(TRY_CAST(nullif(trim(paidinfulldate), '') AS DATE), TRY_STRPTIME(nullif(trim(paidinfulldate), ''), '%-m/%-d/%Y')::DATE) AS paid_in_full_date,
+    COALESCE(TRY_CAST(nullif(trim(chargeoffdate), '') AS DATE), TRY_STRPTIME(nullif(trim(chargeoffdate), ''), '%-m/%-d/%Y')::DATE) AS charge_off_date,
     TRY_CAST(nullif(trim(grosschargeoffamount), '') AS DECIMAL(18,2)) AS gross_charge_off_amount,
     TRY_CAST(nullif(trim(jobssupported), '') AS INTEGER) AS jobs_supported,
     TRY_CAST(nullif(trim(collateralind), '') AS BOOLEAN) AS collateral_ind,
@@ -265,26 +269,47 @@ def _slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
 
 
-def _resolve_resources(program: str, as_of: str) -> list[dict]:
-    """Resolve this program's CSV era files from the live CKAN catalog. Prefer
-    resources whose name carries the as_of label; fall back to all program CSVs."""
+def _resolve_resources(program: str, as_of: str | None) -> tuple[str, list[dict]]:
+    """Resolve this program's CSV era files from SBA's live DKAN/DCAT data.json catalog.
+    Extracts `asof_YYMMDD` from distribution URLs; when `as_of` is empty/'auto'/None,
+    picks the newest published stamp automatically."""
+    import re
     import requests
 
     match = PROGRAM_NAME_MATCH[program]
-    resp = requests.get(CKAN_PACKAGE_SHOW, timeout=60, headers={"User-Agent": _UA})
+    resp = requests.get(SBA_DATA_JSON_URL, timeout=60, headers={"User-Agent": _UA})
     resp.raise_for_status()
-    body = resp.json()
-    if not body.get("success"):
-        raise RuntimeError("CKAN package_show returned success=false")
-    csvs = [
-        {"name": r["name"], "url": r["url"], "id": r.get("id")}
-        for r in body["result"]["resources"]
-        if r.get("format", "").upper() == "CSV" and match in r.get("name", "").lower()
+    catalog = resp.json()
+    datasets = [
+        ds for ds in catalog.get("dataset", [])
+        if ds.get("title", "").strip().lower() == SBA_DATASET_TITLE.lower()
     ]
+    if not datasets:
+        raise RuntimeError(f"Dataset {SBA_DATASET_TITLE!r} not found in {SBA_DATA_JSON_URL}")
+
+    csvs: list[dict] = []
+    for dist in datasets[0].get("distribution", []):
+        fmt = (dist.get("format") or "").upper()
+        title = dist.get("title") or ""
+        url = dist.get("downloadURL") or dist.get("accessURL") or ""
+        if fmt == "CSV" and match in title.lower() and url:
+            m = re.search(r"asof_(\d{6})", url, re.I)
+            stamp = m.group(1) if m else ""
+            csvs.append({"name": title, "url": url, "id": None, "stamp": stamp})
     if not csvs:
         raise RuntimeError(f"No CSV resources for program={program} (match={match!r})")
-    dated = [c for c in csvs if as_of in c["name"].replace(" ", "")]
-    return sorted(dated or csvs, key=lambda c: c["name"])
+
+    req_as_of = (as_of or "").strip().lower()
+    if req_as_of in ("", "auto"):
+        stamps = sorted({c["stamp"] for c in csvs if c["stamp"]})
+        if not stamps:
+            raise RuntimeError(f"Could not detect asof_YYMMDD stamp for program={program}")
+        effective_as_of = stamps[-1]
+    else:
+        effective_as_of = as_of.strip()
+
+    dated = [c for c in csvs if c["stamp"] == effective_as_of or effective_as_of in c["name"].replace(" ", "")]
+    return effective_as_of, sorted(dated or csvs, key=lambda c: c["name"])
 
 
 def _land_or_reuse(s3, url: str, name: str, as_of: str) -> tuple[str, str]:
@@ -325,7 +350,7 @@ def _land_or_reuse(s3, url: str, name: str, as_of: str) -> tuple[str, str]:
     return raw, r2_key
 
 
-def _build_sql(program: str, files: list[str]) -> str:
+def _build_sql(program: str, files: list[str], has_subprogram: bool = True) -> str:
     extra = _SEVENA_X if program == "7a" else _F504_X
     file_list = ", ".join("'" + f.replace("'", "''") + "'" for f in files)
     ser = _surrogate_serialization(_hash_cols(program))
@@ -339,7 +364,7 @@ def _build_sql(program: str, files: list[str]) -> str:
         "header=true, sample_size=-1, ignore_errors=false)\n"
         "),\n"
         "proj AS (\n"
-        "    SELECT\n" + _CORE + extra + _PROV + "\n    FROM raw\n"
+        "    SELECT\n" + _core_sql(has_subprogram) + extra + _PROV + "\n    FROM raw\n"
         "),\n"
         "hashed AS (SELECT *, sha256(" + ser + ") AS _sk_hash FROM proj)\n"
         "SELECT * EXCLUDE (_sk_hash),\n"
@@ -438,7 +463,8 @@ def ingest_sba_program(
         raise ValueError(f"program must be one of {sorted(DATASET_URI)}, got {program!r}")
 
     started_at = dt.datetime.now(dt.timezone.utc)
-    landing_prefix = f"s3://{BUCKET}/{LANDING_PREFIX}asof={as_of}/"
+    effective_as_of = as_of or AS_OF_DEFAULT
+    landing_prefix = f"s3://{BUCKET}/{LANDING_PREFIX}asof={effective_as_of}/"
     rows = 0
     status = "error"
     error: str | None = None
@@ -449,15 +475,27 @@ def ingest_sba_program(
         so = _r2_storage_options()
         s3 = _s3_client()
 
-        for rsc in _resolve_resources(program, as_of):
-            raw, key = _land_or_reuse(s3, rsc["url"], rsc["name"], as_of)
+        effective_as_of, resources = _resolve_resources(program, as_of)
+        landing_prefix = f"s3://{BUCKET}/{LANDING_PREFIX}asof={effective_as_of}/"
+        print(f"[sba_foia] program={program} effective_as_of={effective_as_of} files={len(resources)}")
+        for rsc in resources:
+            raw, key = _land_or_reuse(s3, rsc["url"], rsc["name"], effective_as_of)
             local_files.append(raw)
             landed_keys.append(key)
 
         con = duckdb.connect(":memory:")
         try:
             con.execute("PRAGMA threads=4;")
-            table = con.sql(_build_sql(program, local_files)).to_arrow_table()
+            file_list = ", ".join("'" + f.replace("'", "''") + "'" for f in local_files)
+            present_cols = {
+                r[0].lower()
+                for r in con.execute(
+                    f"DESCRIBE SELECT * FROM read_csv([{file_list}], union_by_name=true, all_varchar=true, header=true) LIMIT 0"
+                ).fetchall()
+            }
+            has_subprogram = "subprogram" in present_cols
+            print(f"[sba_foia] program={program} has_subprogram={has_subprogram}")
+            table = con.sql(_build_sql(program, local_files, has_subprogram=has_subprogram)).to_arrow_table()
         finally:
             con.close()
         rows = table.num_rows
@@ -478,19 +516,20 @@ def ingest_sba_program(
         status = "error"
     finally:
         completed_at = dt.datetime.now(dt.timezone.utc)
-        _record_run(program.upper(), DATASET_URI[program], as_of, landing_prefix,
+        _record_run(program.upper(), DATASET_URI[program], effective_as_of, landing_prefix,
                     len(local_files), landed_keys, int(rows), status, error,
                     started_at, completed_at)
         _post_callback(
             trigger_callback_url,
             {"status": status, "rows": int(rows), "feed": FEED[program],
-             "program": program, "dataset_uri": DATASET_URI[program], "as_of": as_of},
+             "program": program, "dataset_uri": DATASET_URI[program], "as_of": effective_as_of},
         )
 
     if status != "success":
         raise RuntimeError(f"sba_foia ingest failed for program={program}: {error}")
-    return {"feed": FEED[program], "program": program, "rows_processed": int(rows),
-            "files": len(local_files), "dataset_uri": DATASET_URI[program], "status": status}
+    return {"feed": FEED[program], "program": program, "as_of": effective_as_of,
+            "rows_processed": int(rows), "files": len(local_files),
+            "dataset_uri": DATASET_URI[program], "status": status}
 
 
 @app.function(

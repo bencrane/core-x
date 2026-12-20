@@ -500,7 +500,9 @@ def _build_indexes(so: dict) -> None:
         except Exception as exc:  # noqa: BLE001
             print(f"  WARN BITMAP {col} failed: {exc}")
     try:
-        ds.cleanup_old_versions(retain_versions=30)
+        import datetime as dt
+
+        ds.cleanup_old_versions(older_than=dt.timedelta(days=14))
     except Exception as exc:  # noqa: BLE001
         print(f"  WARN cleanup_old_versions failed: {exc}")
 

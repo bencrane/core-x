@@ -839,6 +839,26 @@ def _publish_lance_table(table_sql: str, uri: str, indices: list[tuple[str, str]
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _post_callback(url: str | None, payload: dict) -> None:
+    if not url:
+        return
+    import json
+    import urllib.request
+
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            print(f"Callback POST {resp.status} -> {url}")
+    except Exception as exc:  # noqa: BLE001 — callback is best-effort
+        print(f"WARN: callback POST failed: {exc}")
+
+
 @app.function(
     secrets=[
         modal.Secret.from_name("r2-credentials"),
@@ -848,95 +868,108 @@ def _publish_lance_table(table_sql: str, uri: str, indices: list[tuple[str, str]
     memory=8192,
     cpu=2.0,
 )
-def backfill_all_days(force: bool = False, publish_lance: bool = True) -> dict:
+def backfill_all_days(
+    force: bool = False,
+    publish_lance: bool = True,
+    trigger_callback_url: str | None = None,
+) -> dict:
     """Coordinate parallel parsing across all captured days in R2 and publish Lance datasets."""
-    conn = _pg_conn()
-    with conn.cursor() as cur:
-        cur.execute(DDL)
-    conn.commit()
+    summary: dict = {"status": "error", "feed": "dibbs_rfq_parsed", "days_parsed": 0, "days_failed": 0}
+    try:
+        conn = _pg_conn()
+        with conn.cursor() as cur:
+            cur.execute(DDL)
+        conn.commit()
 
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT post_date, stream, r2_key
-            FROM ops.dibbs_rfq_daily_r2_ingest_runs
-            WHERE status = 'ok'
-              AND stream IN ('solicitation_zip', 'index', 'batch_quote_zip')
-            ORDER BY post_date
-            """
-        )
-        rows = cur.fetchall()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT post_date, stream, r2_key
+                FROM ops.dibbs_rfq_daily_r2_ingest_runs
+                WHERE status = 'ok'
+                  AND stream IN ('solicitation_zip', 'index', 'batch_quote_zip')
+                ORDER BY post_date
+                """
+            )
+            rows = cur.fetchall()
 
-        cur.execute(
-            "SELECT post_date FROM ops.dibbs_pdf_parse_runs WHERE status = 'ok'"
-        )
-        done_dates = {r[0] for r in cur.fetchall()}
-    conn.close()
+            cur.execute(
+                "SELECT post_date FROM ops.dibbs_pdf_parse_runs WHERE status = 'ok'"
+            )
+            done_dates = {r[0] for r in cur.fetchall()}
+        conn.close()
 
-    by_date: dict[dt.date, dict[str, str]] = defaultdict(dict)
-    for pdate, stream, r2_key in rows:
-        by_date[pdate][stream] = r2_key
+        by_date: dict[dt.date, dict[str, str]] = defaultdict(dict)
+        for pdate, stream, r2_key in rows:
+            by_date[pdate][stream] = r2_key
 
-    tasks: list[dict] = []
-    for pdate in sorted(by_date):
-        streams = by_date[pdate]
-        if "solicitation_zip" not in streams:
-            continue
-        if not force and pdate in done_dates:
-            continue
-        tasks.append(
-            {
-                "post_date": pdate.isoformat(),
-                "ca_key": streams["solicitation_zip"],
-                "in_key": streams.get("index"),
-                "bq_key": streams.get("batch_quote_zip"),
-            }
-        )
+        tasks: list[dict] = []
+        for pdate in sorted(by_date):
+            streams = by_date[pdate]
+            if "solicitation_zip" not in streams:
+                continue
+            if not force and pdate in done_dates:
+                continue
+            tasks.append(
+                {
+                    "post_date": pdate.isoformat(),
+                    "ca_key": streams["solicitation_zip"],
+                    "in_key": streams.get("index"),
+                    "bq_key": streams.get("batch_quote_zip"),
+                }
+            )
 
-    print(f"Found {len(by_date)} total solicitation_zip days; {len(tasks)} pending parse.")
-    ok_cnt = 0
-    err_cnt = 0
-    tot_pdfs = 0
-    tot_hist = 0
+        print(f"Found {len(by_date)} total solicitation_zip days; {len(tasks)} pending parse.")
+        ok_cnt = 0
+        err_cnt = 0
+        tot_pdfs = 0
+        tot_hist = 0
 
-    if tasks:
-        results = list(parse_one_day.map(tasks, return_exceptions=True))
-        for r in results:
-            if isinstance(r, Exception):
-                err_cnt += 1
-                print(f"Day error: {r}")
-            else:
-                ok_cnt += 1
-                tot_pdfs += r["total_pdfs"]
-                tot_hist += r["history_rows"]
+        if tasks:
+            results = list(parse_one_day.map(tasks, return_exceptions=True))
+            for r in results:
+                if isinstance(r, Exception):
+                    err_cnt += 1
+                    print(f"Day error: {r}")
+                else:
+                    ok_cnt += 1
+                    tot_pdfs += r["total_pdfs"]
+                    tot_hist += r["history_rows"]
 
-    lance_counts: dict[str, int] = {}
-    if publish_lance:
-        print("Publishing Lance datasets to s3://data-sink/active/dibbs_*/ ...")
-        lance_counts["dibbs_solicitation_items"] = _publish_lance_table(
-            "SELECT * FROM dibbs.solicitation_items",
-            "s3://data-sink/active/dibbs_solicitation_items/",
-            [("nsn", "BTREE"), ("solicitation_number", "BTREE")],
-        )
-        lance_counts["dibbs_approved_makers"] = _publish_lance_table(
-            "SELECT * FROM dibbs.approved_makers",
-            "s3://data-sink/active/dibbs_approved_makers/",
-            [("nsn", "BTREE"), ("maker_cage", "BTREE")],
-        )
-        lance_counts["dibbs_procurement_history"] = _publish_lance_table(
-            "SELECT * FROM dibbs.procurement_history",
-            "s3://data-sink/active/dibbs_procurement_history/",
-            [("nsn", "BTREE"), ("winner_cage", "BTREE")],
-        )
-        print(f"Published Lance datasets: {lance_counts}")
+        lance_counts: dict[str, int] = {}
+        if publish_lance:
+            print("Publishing Lance datasets to s3://data-sink/active/dibbs_*/ ...")
+            lance_counts["dibbs_solicitation_items"] = _publish_lance_table(
+                "SELECT * FROM dibbs.solicitation_items",
+                "s3://data-sink/active/dibbs_solicitation_items/",
+                [("nsn", "BTREE"), ("solicitation_number", "BTREE")],
+            )
+            lance_counts["dibbs_approved_makers"] = _publish_lance_table(
+                "SELECT * FROM dibbs.approved_makers",
+                "s3://data-sink/active/dibbs_approved_makers/",
+                [("nsn", "BTREE"), ("maker_cage", "BTREE")],
+            )
+            lance_counts["dibbs_procurement_history"] = _publish_lance_table(
+                "SELECT * FROM dibbs.procurement_history",
+                "s3://data-sink/active/dibbs_procurement_history/",
+                [("nsn", "BTREE"), ("winner_cage", "BTREE")],
+            )
+            print(f"Published Lance datasets: {lance_counts}")
 
-    summary = {
-        "status": "ok" if err_cnt == 0 else "partial_error",
-        "days_parsed": ok_cnt,
-        "days_failed": err_cnt,
-        "total_pdfs_parsed": tot_pdfs,
-        "total_history_rows": tot_hist,
-        "lance_counts": lance_counts,
-    }
-    print(f"Backfill complete: {summary}")
-    return summary
+        summary = {
+            "status": "success" if err_cnt == 0 else "error",
+            "feed": "dibbs_rfq_parsed",
+            "rows": int(tot_pdfs),
+            "days_parsed": ok_cnt,
+            "days_failed": err_cnt,
+            "total_pdfs_parsed": tot_pdfs,
+            "total_history_rows": tot_hist,
+            "lance_counts": lance_counts,
+        }
+        print(f"Backfill complete: {summary}")
+        return summary
+    except BaseException as exc:
+        summary = {"status": "error", "feed": "dibbs_rfq_parsed", "error": str(exc), "rows": 0}
+        raise
+    finally:
+        _post_callback(trigger_callback_url, summary)

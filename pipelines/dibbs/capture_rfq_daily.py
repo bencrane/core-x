@@ -64,13 +64,11 @@ INTER_REQUEST_DELAY_S = 1.0  # .mil politeness: single client, low and slow
 FEED = "dibbs_rfq_daily"
 SCRATCH_DIR = "/tmp/dibbs"
 
-# 13-char DLA PIID: SPE + 3 alnum + 2-digit FY + type letter + 4-char serial.
-# The serial is ALPHANUMERIC, not strictly digits — real data carries e.g.
-# SPE2DS26T170H (serial "170H", verified 2026-07-29), alongside the all-digit
-# SPE1C126Q0299 / SPE1C126T1560 from the probe. A digits-only serial wrongly
-# rejects legitimate indexes. This still rejects the HTML 404 masquerade, whose
-# line 1 never starts SPE + 10 alphanumerics.
-SOL_RX = r"^SPE[A-Z0-9]{3}\d{2}[A-Z][A-Z0-9]{4}"
+# 13-char federal PIID: 6-char DoDAAC + 2-digit FY + type letter + 4-char serial.
+# Previously hardcoded ^SPE, which rejected valid non-SPE DLA DoDAAC prefixes
+# like SP4705 (e.g. SP470527T0001 on line 1 of in261209.txt). Still rejects any
+# HTML 404 masquerade, whose line 1 never matches a 13-char PIID.
+SOL_RX = r"^[A-Z0-9]{6}\d{2}[A-Z][A-Z0-9]{4}"
 
 OPS_DDL = """
 CREATE SCHEMA IF NOT EXISTS ops;

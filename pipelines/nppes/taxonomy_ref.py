@@ -56,10 +56,10 @@ FEED = "nppes_taxonomy_ref"
 # Flat reference prefix (no snapshot partition — slowly-changing dimension). Env-overridable.
 PREFIX = os.environ.get("NPPES_TAXONOMY_REF_PREFIX", "active/nppes_taxonomy_ref").strip("/")
 
-# Current NUCC code set. The version is encoded in the filename (…_251.csv → 25.1).
+# Current NUCC code set. The version is encoded in the filename (…_261.csv → 26.1).
 CSV_URL = os.environ.get(
     "NUCC_TAXONOMY_CSV_URL",
-    "https://nucc.org/images/stories/CSV/nucc_taxonomy_251.csv",
+    "https://nucc.org/images/stories/CSV/nucc_taxonomy_261.csv",
 )
 # Polite UA — some origins 403 a bare client.
 HTTP_UA = os.environ.get("NUCC_HTTP_UA", "core-x-data-engine (compliance@substrate)")
@@ -394,6 +394,27 @@ def apply_state_schema() -> dict:
     return {"status": "success", "present": str(present)}
 
 
+def _latest_taxonomy_uri() -> str:
+    """Resolve the newest active/nppes_provider_taxonomy/snapshot=YYYY-MM/ prefix."""
+    try:
+        s3 = _s3_client()
+        resp = s3.list_objects_v2(
+            Bucket=BUCKET,
+            Prefix="active/nppes_provider_taxonomy/",
+            Delimiter="/",
+        )
+        snaps = sorted(
+            cp["Prefix"]
+            for cp in resp.get("CommonPrefixes", [])
+            if "snapshot=" in cp["Prefix"]
+        )
+        if snaps:
+            return f"s3://{BUCKET}/{snaps[-1]}"
+    except Exception as exc:  # noqa: BLE001 — fallback to known snapshot
+        print(f"WARN: latest taxonomy snapshot lookup failed: {exc}")
+    return f"s3://{BUCKET}/active/nppes_provider_taxonomy/snapshot=2026-05/"
+
+
 @app.function(
     secrets=[modal.Secret.from_name("r2-credentials"), modal.Secret.from_name("hqx-postgres")],
     timeout=60 * 20, memory=4096, cpu=2.0,
@@ -406,7 +427,7 @@ def ingest(csv_url: str | None = None, publish_to_r2: bool = True) -> dict:
     version = derive_version(url)
     started_at = dt.datetime.now(dt.timezone.utc)
     status, error, gate_result, b = "error", None, None, {}
-    tax_uri = f"s3://{BUCKET}/active/nppes_provider_taxonomy/snapshot=2026-05/"
+    tax_uri = _latest_taxonomy_uri()
     try:
         csv_path = fetch_csv(url, SCRATCH_DIR)
         b = build_all(csv_path, source_url=url, nucc_version=version)
@@ -446,7 +467,7 @@ def ingest(csv_url: str | None = None, publish_to_r2: bool = True) -> dict:
 
 @app.function(secrets=[modal.Secret.from_name("r2-credentials")], timeout=60 * 10)
 def verify_published() -> dict:
-    tax_uri = f"s3://{BUCKET}/active/nppes_provider_taxonomy/snapshot=2026-05/"
+    tax_uri = _latest_taxonomy_uri()
     return run_gate(local=None, taxonomy_uri=tax_uri)
 
 

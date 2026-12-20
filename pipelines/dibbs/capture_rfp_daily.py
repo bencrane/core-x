@@ -470,11 +470,12 @@ def _parse_rfprecs_rows(html: str) -> list[dict]:
         c_cls = _cell("th6")
         c_buy = _cell("th7")
 
-        m_pid = re.search(r"Pid\.aspx\?sn=([A-Z0-9]+)&(?:amp;)?nsn=([A-Z0-9]+)", c_nsn, re.I)
-        m_sn = re.search(r"RfpRec\.aspx\?sn=([A-Z0-9]+)", c_sol, re.I)
+        m_pid = re.search(r"Pid\.aspx\?sn=([A-Z0-9]{13})&(?:amp;)?nsn=([A-Z0-9]+)", c_nsn, re.I)
+        m_sn = re.search(r"RfpRec\.aspx\?sn=([A-Z0-9]{13})(?:[&'\"]|$)", c_sol, re.I)
         sn = (m_sn.group(1) if m_sn else (m_pid.group(1) if m_pid else "")).upper()
         nsn = (m_pid.group(2) if m_pid else re.sub(r"[^0-9A-Z]", "", re.sub(r"<[^>]+>", "", c_nsn))).upper()
-        if not sn:
+        # Guard against malformed SAP E-Procurement draft placeholders (e.g. 27T{NEWT{NEW on 2026-11-23).
+        if not sn or not re.fullmatch(r"[A-Z0-9]{13}", sn):
             continue
 
         m_fmt = re.search(r">([A-Z0-9]{6}-\d{2}-[A-Z]-[A-Z0-9]{4})<", c_sol, re.I)

@@ -1,4 +1,4 @@
-import { task, wait, logger } from "@trigger.dev/sdk";
+import { schedules, task, wait, logger } from "@trigger.dev/sdk";
 
 /**
  * Control plane — USAspending API FRESH (prime contract+IDV) daily APPEND top-up.
@@ -73,6 +73,48 @@ export const usaspendingApiFreshDaily = task({
     }
 
     logger.info("usaspending_api_fresh daily append complete", { ...result.output });
+    return result.output;
+  },
+});
+
+export const usaspendingApiFreshSchedule = schedules.task({
+  id: "usaspending-api-fresh-schedule",
+  cron: { pattern: "30 8 * * *", timezone: "UTC" },
+  maxDuration: 3900,
+  run: async (_payload, { ctx }) => {
+    const token = await wait.createToken({
+      timeout: "2h",
+      tags: ["usaspending-api-fresh", "modal-dispatch"],
+    });
+    const res = await fetch(requireEnv("MODAL_DISPATCHER_URL"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Modal-Key": requireEnv("MODAL_KEY"),
+        "Modal-Secret": requireEnv("MODAL_SECRET"),
+      },
+      body: JSON.stringify({
+        app_name: "usaspending-api-fresh",
+        function_name: "run_daily",
+        kwargs: { days: 7 },
+        trigger_callback_url: token.url,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`dispatcher ${res.status}: ${body.slice(0, 500)}`);
+    }
+    logger.info("Dispatched scheduled usaspending_api_fresh daily → Modal", {
+      tokenId: token.id,
+      triggerRunId: ctx.run.id,
+    });
+    const result = await wait.forToken<FreshDailyCallback>(token.id);
+    if (!result.ok) {
+      throw new Error(`usaspending_api_fresh schedule timed out (token ${token.id})`);
+    }
+    if (result.output.status !== "success") {
+      throw new Error(`usaspending_api_fresh schedule failed: ${JSON.stringify(result.output)}`);
+    }
     return result.output;
   },
 });
