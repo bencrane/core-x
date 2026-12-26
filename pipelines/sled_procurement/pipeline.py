@@ -32,6 +32,10 @@ from pipelines._shared.public_ingest_common import (
     utc_watermark,
 )
 from pipelines.sled_procurement.discover_portals import run_portal_discovery
+from pipelines.sled_procurement.ionwave_and_publicpurchase import (
+    ingest_ionwave_sources,
+    ingest_publicpurchase_sources,
+)
 from pipelines.sled_procurement.ledger import (
     ensure_sled_ledgers,
     load_enabled_sources,
@@ -291,6 +295,8 @@ def execute_phase1_ingest(
         rollup_sources = load_enabled_sources(("state_rollup",))
         socrata_sources = load_enabled_sources(("socrata",))
         bonfire_sources = load_enabled_sources(("bonfire",))
+        ionwave_sources = load_enabled_sources(("ionwave",))
+        publicpurchase_sources = load_enabled_sources(("publicpurchase",))
         planetbids_sources = load_enabled_sources(("planetbids",))
         opengov_sources = load_enabled_sources(("opengov",))
 
@@ -321,10 +327,18 @@ def execute_phase1_ingest(
         all_bidders.extend(soc_bidders)
         all_receipts.extend(soc_recs)
 
-        # 5. Multi-Tenant GovTech SaaS Portals (Bonfire + PlanetBids + OpenGov canary-gated)
+        # 5. Multi-Tenant GovTech SaaS Portals (Bonfire + IonWave + PublicPurchase + PlanetBids + OpenGov canary-gated)
         bf_sols, bf_recs = ingest_bonfire_sources(bonfire_sources, include_past=True)
         all_solicitations.extend(bf_sols)
         all_receipts.extend(bf_recs)
+
+        iw_sols, iw_recs = ingest_ionwave_sources(ionwave_sources)
+        all_solicitations.extend(iw_sols)
+        all_receipts.extend(iw_recs)
+
+        pp_sols, pp_recs = ingest_publicpurchase_sources(publicpurchase_sources)
+        all_solicitations.extend(pp_sols)
+        all_receipts.extend(pp_recs)
 
         pb_og_sols, pb_og_recs = probe_planetbids_and_opengov_portals(
             planetbids_sources,

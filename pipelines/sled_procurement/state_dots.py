@@ -1771,8 +1771,20 @@ def _ingest_nysdot(src: SourceSpec) -> tuple[list[dict[str, Any]], SourceRunRece
     except Exception:  # noqa: BLE001
         pass
 
+    # Enrich with live open NYSDOT / Thruway / Bridge Authority advertisements from NYS Contract Reporter
+    try:
+        from pipelines.sled_procurement.phase2_state_dots import fetch_nyscr_dot_enrichment
+
+        nyscr_open_rows = fetch_nyscr_dot_enrichment(src)
+        if nyscr_open_rows:
+            http_code = 200
+            solicitations.extend(nyscr_open_rows)
+    except Exception:  # noqa: BLE001
+        pass
+
+    open_cnt = sum(1 for r in solicitations if r.get("status") == "open")
     eff_status = "ok" if solicitations else ("blocked_waf" if web_blocked else "empty_valid")
-    err_note = "www.dot.ny.gov protected by Cloudflare challenge; used data.ny.gov transportation feed" if web_blocked else None
+    err_note = "www.dot.ny.gov protected by Cloudflare challenge; used nyscr.ny.gov + data.ny.gov transportation feeds" if web_blocked else None
     receipt = SourceRunReceipt(
         source_uid=src.source_uid,
         started_at=t0,
@@ -1780,12 +1792,13 @@ def _ingest_nysdot(src: SourceSpec) -> tuple[list[dict[str, Any]], SourceRunRece
         status=eff_status,
         http_status=http_code,
         rows_fetched=len(solicitations),
-        rows_open=0,
+        rows_open=open_cnt,
+        rows_new_delta=open_cnt,
         watermark_before=src.watermark_cursor,
-        watermark_after=f"nysdot:{_now_utc().strftime('%Y-%m-%d')}:{len(solicitations)}",
+        watermark_after=f"nysdot:{_now_utc().strftime('%Y-%m-%d')}:open={open_cnt}:total={len(solicitations)}",
         error_detail=err_note,
     )
-    print(f"[dot:nysdot] status={eff_status} rows={len(solicitations):,} ({err_note or 'clean'})", flush=True)
+    print(f"[dot:nysdot] status={eff_status} rows={len(solicitations):,} open={open_cnt:,} ({err_note or 'clean'})", flush=True)
     return solicitations, receipt
 
 
@@ -1898,5 +1911,15 @@ def ingest_state_dot_sources(
         s_rows, rec = _ingest_nysdot(by_uid["dot:nysdot"])
         solicitations.extend(s_rows)
         receipts.append(rec)
+
+    from pipelines.sled_procurement.phase2_state_dots import ingest_phase2_state_dots
+
+    p2_sols, p2_bidders, p2_recs = ingest_phase2_state_dots(
+        by_uid,
+        arcgis_helper_fn=_ingest_arcgis_dot_features,
+    )
+    solicitations.extend(p2_sols)
+    bidders.extend(p2_bidders)
+    receipts.extend(p2_recs)
 
     return solicitations, pay_items, bidders, receipts
