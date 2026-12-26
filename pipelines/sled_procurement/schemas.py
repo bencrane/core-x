@@ -12,12 +12,14 @@ SOLICITATIONS_DATASET = "sled_solicitations"
 PAY_ITEMS_DATASET = "state_dot_pay_items"
 BIDDERS_DATASET = "sled_bidders_and_awards"
 DOCS_DATASET = "sled_solicitation_documents"
+CONTRACTS_DATASET = "sled_active_and_expiring_contracts"
 
 PORTALS_URI = ACTIVE_BASE + PORTALS_DATASET + "/"
 SOLICITATIONS_URI = ACTIVE_BASE + SOLICITATIONS_DATASET + "/"
 PAY_ITEMS_URI = ACTIVE_BASE + PAY_ITEMS_DATASET + "/"
 BIDDERS_URI = ACTIVE_BASE + BIDDERS_DATASET + "/"
 DOCS_URI = ACTIVE_BASE + DOCS_DATASET + "/"
+CONTRACTS_URI = ACTIVE_BASE + CONTRACTS_DATASET + "/"
 
 LEDGER_BATCH_TABLE = "sled_batch_runs"
 FEED_NAME = "sled_procurement"
@@ -54,6 +56,23 @@ BIDDERS_BITMAP_COLS = ("source_uid", "state", "record_kind", "company_state")
 
 DOCS_BTREE_COLS = ("doc_uid", "solicitation_uid", "posted_or_amended_date")
 DOCS_BITMAP_COLS = ("source_uid", "adapter_family", "state", "broad_sector", "doc_role", "file_format")
+
+CONTRACTS_BTREE_COLS = (
+    "contract_uid",
+    "contract_number",
+    "normalized_buyer_name",
+    "normalized_incumbent_name",
+    "effective_date",
+    "expiration_date",
+)
+CONTRACTS_BITMAP_COLS = (
+    "source_uid",
+    "adapter_family",
+    "jurisdiction_level",
+    "state",
+    "broad_sector",
+    "recompete_window_bucket",
+)
 
 
 def typed_solicitations_sql(source_table: str) -> str:
@@ -200,4 +219,44 @@ def typed_solicitation_docs_sql(source_table: str) -> str:
       AND doc_url IS NOT NULL
       AND TRIM(CAST(doc_url AS VARCHAR)) <> ''
     QUALIFY row_number() OVER (PARTITION BY CAST(doc_uid AS VARCHAR) ORDER BY ingested_at DESC) = 1
+    """
+
+
+def typed_active_contracts_sql(source_table: str) -> str:
+    """Deterministic DuckDB SQL projection casting active & expiring SLED term contracts."""
+    return f"""
+    SELECT
+        CAST(contract_uid AS VARCHAR)                   AS contract_uid,
+        CAST(source_uid AS VARCHAR)                     AS source_uid,
+        CAST(adapter_family AS VARCHAR)                 AS adapter_family,
+        NULLIF(TRIM(CAST(contract_number AS VARCHAR)), '') AS contract_number,
+        NULLIF(TRIM(CAST(source_url AS VARCHAR)), '')   AS source_url,
+        NULLIF(TRIM(CAST(buyer_name AS VARCHAR)), '')   AS buyer_name,
+        {name_norm("buyer_name")}                       AS normalized_buyer_name,
+        CAST(jurisdiction_level AS VARCHAR)             AS jurisdiction_level,
+        NULLIF(UPPER(TRIM(CAST(state AS VARCHAR))), '') AS state,
+        COALESCE(NULLIF(TRIM(CAST(broad_sector AS VARCHAR)), ''), 'other') AS broad_sector,
+        NULLIF(TRIM(CAST(commodity_code AS VARCHAR)), '') AS commodity_code,
+        NULLIF(SUBSTR(TRIM(CAST(commodity_description AS VARCHAR)), 1, 400), '') AS commodity_description,
+        NULLIF(SUBSTR(TRIM(CAST(title AS VARCHAR)), 1, 500), '') AS title,
+        NULLIF(TRIM(CAST(incumbent_vendor_name AS VARCHAR)), '') AS incumbent_vendor_name,
+        {name_norm("incumbent_vendor_name")}            AS normalized_incumbent_name,
+        TRY_CAST(award_or_ceiling_amount AS DOUBLE)     AS award_or_ceiling_amount,
+        TRY_CAST(spend_to_date_amount AS DOUBLE)        AS spend_to_date_amount,
+        TRY_CAST(effective_date AS DATE)                AS effective_date,
+        TRY_CAST(expiration_date AS DATE)               AS expiration_date,
+        TRY_CAST(days_until_expiration AS INTEGER)      AS days_until_expiration,
+        COALESCE(NULLIF(TRIM(CAST(recompete_window_bucket AS VARCHAR)), ''), 'multi_year_active') AS recompete_window_bucket,
+        NULLIF(SUBSTR(TRIM(CAST(renewal_options_text AS VARCHAR)), 1, 400), '') AS renewal_options_text,
+        NULLIF(SUBSTR(CAST(raw_json AS VARCHAR), 1, 8000), '') AS raw_json,
+        COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) AS ingested_at
+    FROM {source_table}
+    WHERE contract_uid IS NOT NULL
+      AND TRIM(CAST(contract_uid AS VARCHAR)) <> ''
+      AND incumbent_vendor_name IS NOT NULL
+      AND TRIM(CAST(incumbent_vendor_name AS VARCHAR)) <> ''
+    QUALIFY row_number() OVER (
+        PARTITION BY CAST(contract_uid AS VARCHAR)
+        ORDER BY COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) DESC
+    ) = 1
     """
