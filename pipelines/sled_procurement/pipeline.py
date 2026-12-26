@@ -31,6 +31,7 @@ from pipelines._shared.public_ingest_common import (
     r2_storage_options,
     utc_watermark,
 )
+from pipelines.sled_procurement.civicplus import ingest_civicplus_sources
 from pipelines.sled_procurement.discover_portals import run_portal_discovery
 from pipelines.sled_procurement.ionwave_and_publicpurchase import (
     ingest_ionwave_sources,
@@ -68,6 +69,7 @@ from pipelines.sled_procurement.schemas import (
     typed_pay_items_sql,
     typed_solicitations_sql,
 )
+from pipelines.sled_procurement.special_authorities import ingest_special_authority_sources
 from pipelines.sled_procurement.state_dots import ingest_state_dot_sources
 from pipelines.sled_procurement.state_rollups import ingest_state_rollup_sources
 
@@ -293,6 +295,8 @@ def execute_phase1_ingest(
 
         dot_sources = load_enabled_sources(("state_dot",))
         rollup_sources = load_enabled_sources(("state_rollup",))
+        special_auth_sources = load_enabled_sources(("special_authority",))
+        civicplus_sources = load_enabled_sources(("civicplus",))
         socrata_sources = load_enabled_sources(("socrata",))
         bonfire_sources = load_enabled_sources(("bonfire",))
         ionwave_sources = load_enabled_sources(("ionwave",))
@@ -317,6 +321,17 @@ def execute_phase1_ingest(
         all_solicitations.extend(ru_sols)
         all_bidders.extend(ru_bidders)
         all_receipts.extend(ru_recs)
+
+        # 3b. Phase 3 Standalone Megaproject Special Authorities (55 Ports, Airports, Transit/Turnpikes, Water/Flood)
+        sa_sols, sa_bidders, sa_recs = ingest_special_authority_sources(special_auth_sources)
+        all_solicitations.extend(sa_sols)
+        all_bidders.extend(sa_bidders)
+        all_receipts.extend(sa_recs)
+
+        # 3c. Phase 3 National CivicPlus /Bids.aspx Municipal, County & Special-District Engine
+        cp_sols, cp_recs = ingest_civicplus_sources(civicplus_sources)
+        all_solicitations.extend(cp_sols)
+        all_receipts.extend(cp_recs)
 
         # 4. Socrata Open-Data Views (NYC, LA, Chicago, Cook County, Montgomery MD, DE, IL, Baton Rouge, Mesa, Cambridge, NY Authorities)
         soc_sols, soc_bidders, soc_recs = ingest_socrata_sources(

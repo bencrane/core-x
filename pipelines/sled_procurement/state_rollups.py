@@ -591,6 +591,8 @@ def _ingest_va_eva(src: SourceSpec) -> tuple[list[dict[str, Any]], list[dict[str
 
     # Fallback / Enrichment: Official Virginia Open Data Portal CKAN current-FY eVA CSV stream
     if not solicitations:
+        status = "maintenance"
+        err_msg = "mvendor.cgieva.com VBO Solr unavailable (maintenance window); loaded CKAN eVA contract stream"
         try:
             ckan = requests.get(
                 "https://data.virginia.gov/api/3/action/package_search",
