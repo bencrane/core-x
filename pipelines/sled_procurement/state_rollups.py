@@ -1188,4 +1188,10 @@ def ingest_state_rollup_sources(
     solicitations.extend(p2_sols)
     receipts.extend(p2_recs)
 
+    from pipelines.sled_procurement.phase4_erp_and_states import ingest_phase4_state_erps
+
+    p4_sols, p4_recs = ingest_phase4_state_erps(by_uid)
+    solicitations.extend(p4_sols)
+    receipts.extend(p4_recs)
+
     return solicitations, bidders, receipts
