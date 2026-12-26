@@ -863,6 +863,10 @@ def run_portal_discovery(
         discover_ionwave_portals,
         discover_publicpurchase_portals,
     )
+    from pipelines.sled_procurement.phase4_erp_and_states import (
+        PHASE4_JAGGAER_MULTI_TENANT_SPECS,
+        PHASE4_STATE_ERP_SPECS,
+    )
     from pipelines.sled_procurement.special_authorities import PHASE3_SPECIAL_AUTHORITY_SPECS
 
     existing_cp_domains = {
@@ -880,7 +884,11 @@ def run_portal_discovery(
         all_specs[s.source_uid] = s
     for s in PHASE2_STATE_ROLLUP_SPECS:
         all_specs[s.source_uid] = s
+    for s in PHASE4_STATE_ERP_SPECS:
+        all_specs[s.source_uid] = s
     for s in PHASE3_SPECIAL_AUTHORITY_SPECS:
+        all_specs[s.source_uid] = s
+    for s in PHASE4_JAGGAER_MULTI_TENANT_SPECS:
         all_specs[s.source_uid] = s
     for s in discover_socrata_catalog_specs():
         all_specs[s.source_uid] = s

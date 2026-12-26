@@ -85,7 +85,13 @@ def ingest_ionwave_sources(
                         lambda _h=host, _rh=rel_href: sess.get(f"https://{_h}/{_rh}", timeout=(10, 25)),
                     )
                     last_http = r_grid.status_code
+                    if r_grid.status_code == 429:
+                        status = "throttled"
+                        err_msg = "HTTP 429 on SourcingEvents.aspx"
+                        continue
                     if r_grid.status_code >= 400 or "Invalid Address Requested" in r_grid.text[:1500]:
+                        status = "http_error"
+                        err_msg = f"HTTP {r_grid.status_code} on SourcingEvents.aspx"
                         continue
 
                     trs = re.findall(

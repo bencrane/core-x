@@ -1492,10 +1492,52 @@ def ingest_phase2_state_dots(
         solicitations.extend(s_rows)
         receipts.append(rec)
 
-    for waf_uid in ("dot:adot", "dot:msdot"):
-        if waf_uid in by_uid:
-            s_rows, rec = _probe_fail_closed_dot(by_uid[waf_uid])
-            solicitations.extend(s_rows)
-            receipts.append(rec)
+    if "dot:adot" in by_uid:
+        adot_src = by_uid["dot:adot"]
+        _, rec_adot = _probe_fail_closed_dot(adot_src)
+        # Pivot cleanly to official Arizona APP Ivalua portal (app.az.gov) filtered to ADOT
+        try:
+            from pipelines.sled_procurement.phase4_erp_and_states import ingest_ivalua_direct_html
+
+            az_proxy = SourceSpec(
+                source_uid=adot_src.source_uid,
+                adapter_family="state_dot",
+                tenant_slug="adot",
+                agency_name=adot_src.agency_name,
+                normalized_agency_name=adot_src.normalized_agency_name,
+                jurisdiction_level="state_dot",
+                authority_type="highway_dot",
+                state="AZ",
+                county_fips=None,
+                city="Phoenix",
+                portal_url="https://app.az.gov/page.aspx/en/rfp/request_browse_public",
+            )
+            az_all, az_rec = ingest_ivalua_direct_html(az_proxy)
+            adot_rows = [
+                r
+                for r in az_all
+                if any(k in (r.get("buyer_name") or "").lower() for k in ("transportation", "adot", "highway"))
+            ]
+            for r in adot_rows:
+                r["adapter_family"] = "state_dot"
+                r["jurisdiction_level"] = "state_dot"
+                r["authority_type"] = "highway_dot"
+            if adot_rows:
+                open_cnt = sum(1 for r in adot_rows if r["status"] == "open")
+                rec_adot.status = "ok"
+                rec_adot.http_status = az_rec.http_status
+                rec_adot.rows_fetched = len(adot_rows)
+                rec_adot.rows_open = open_cnt
+                rec_adot.rows_new_delta = open_cnt
+                rec_adot.error_detail = "azdot.gov gated by Cloudflare; loaded ADOT solicitations via app.az.gov"
+                solicitations.extend(adot_rows)
+        except Exception:  # noqa: BLE001
+            pass
+        receipts.append(rec_adot)
+
+    if "dot:msdot" in by_uid:
+        s_rows, rec = _probe_fail_closed_dot(by_uid["dot:msdot"])
+        solicitations.extend(s_rows)
+        receipts.append(rec)
 
     return solicitations, bidders, receipts

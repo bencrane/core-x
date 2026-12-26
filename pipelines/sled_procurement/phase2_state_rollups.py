@@ -42,11 +42,13 @@ def _now_utc() -> dt.datetime:
 
 
 def _is_bot_challenge_html(html_text: str) -> bool:
-    head = (html_text or "")[:2500].lower()
+    head = (html_text or "")[:3000].lower()
     return any(
         marker in head
         for marker in (
-            "<title>just a moment...</title>",
+            "<title>just a moment",
+            "validate.perfdrive.com",
+            "anubis_challenge",
             "cf-turnstile",
             "g-recaptcha",
             "hcaptcha",

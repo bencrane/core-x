@@ -43,6 +43,7 @@ from pipelines.sled_procurement.ledger import (
     mirror_sources_to_r2_lance,
     record_source_receipts,
 )
+from pipelines.sled_procurement.phase4_erp_and_states import ingest_jaggaer_sources
 from pipelines.sled_procurement.saas_and_open_data import (
     ingest_bonfire_sources,
     ingest_socrata_sources,
@@ -297,6 +298,7 @@ def execute_phase1_ingest(
         rollup_sources = load_enabled_sources(("state_rollup",))
         special_auth_sources = load_enabled_sources(("special_authority",))
         civicplus_sources = load_enabled_sources(("civicplus",))
+        jaggaer_sources = load_enabled_sources(("jaggaer",))
         socrata_sources = load_enabled_sources(("socrata",))
         bonfire_sources = load_enabled_sources(("bonfire",))
         ionwave_sources = load_enabled_sources(("ionwave",))
@@ -342,7 +344,11 @@ def execute_phase1_ingest(
         all_bidders.extend(soc_bidders)
         all_receipts.extend(soc_recs)
 
-        # 5. Multi-Tenant GovTech SaaS Portals (Bonfire + IonWave + PublicPurchase + PlanetBids + OpenGov canary-gated)
+        # 5. Multi-Tenant GovTech & Enterprise ERP SaaS Portals (Jaggaer + Bonfire + IonWave + PublicPurchase + PlanetBids + OpenGov canary-gated)
+        jag_sols, jag_recs = ingest_jaggaer_sources(jaggaer_sources)
+        all_solicitations.extend(jag_sols)
+        all_receipts.extend(jag_recs)
+
         bf_sols, bf_recs = ingest_bonfire_sources(bonfire_sources, include_past=True)
         all_solicitations.extend(bf_sols)
         all_receipts.extend(bf_recs)
@@ -507,7 +513,7 @@ def execute_phase1_ingest(
     cpu=4,
     memory=16384,
     max_containers=1,
-    timeout=3600,
+    timeout=5400,
     retries=0,
 )
 def ingest_sled_procurement_all(
