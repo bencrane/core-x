@@ -177,6 +177,8 @@ IN_SCOPE_RUNS_TABLES = [
     "fcc_faa_hardware_runs",
     "energy_industrial_macro_runs",
     "govcon_credit_disputes_runs",
+    # National SLED procurement & State DOT letting plane
+    "sled_batch_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
@@ -412,6 +414,29 @@ def _sidecar_checks_enabled(cur) -> bool:
     return True if row is None else bool(row[0])
 
 
+def _check_sled_silent_zero(cur, error_window_hours: int) -> list[str]:
+    """Alert on active SLED / State DOT portals that dropped >70% against their 7d rolling baseline."""
+    cur.execute("SELECT to_regclass('ops.sled_sources')")
+    if cur.fetchone()[0] is None:
+        return []
+    cur.execute(
+        """
+        SELECT source_uid, agency_name, last_open_count, round(rolling_7d_open_avg::numeric, 1)
+        FROM ops.sled_sources
+        WHERE is_enabled = TRUE
+          AND last_status = 'silent_zero_suspect'
+          AND last_attempted_at >= now() - make_interval(hours => %s)
+        ORDER BY rolling_7d_open_avg DESC
+        LIMIT 15
+        """,
+        (error_window_hours,),
+    )
+    return [
+        f"SILENT ZERO DRIFT: {uid} ({name}) returned {open_cnt} open rows vs 7d avg {avg7}"
+        for uid, name, open_cnt, avg7 in cur.fetchall()
+    ]
+
+
 @app.function(
     secrets=[
         modal.Secret.from_name("hqx-postgres"),
@@ -447,6 +472,7 @@ def check(
                 findings += _check_hung_ingests(cur, hung_build_minutes)
                 findings += _check_error_rows(cur, error_window_hours)
                 findings += _check_cadence(cur)
+                findings += _check_sled_silent_zero(cur, error_window_hours)
     except Exception as exc:  # noqa: BLE001 — the watchdog itself failing is an alert
         checks_failed.append(f"WATCHDOG DEGRADED: ledger checks failed — {type(exc).__name__}: {exc}")
 
