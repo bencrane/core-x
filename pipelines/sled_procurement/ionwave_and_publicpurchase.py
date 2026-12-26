@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import time
 from typing import Any
 
 import requests
@@ -40,13 +41,15 @@ def ingest_ionwave_sources(
     if not sources:
         return solicitations, receipts
 
-    # IonWave enforces ~20 req/min across *.ionwave.net SourcingEvents.aspx; pace at 0.30-0.33 req/s
-    gov = RateGovernor(host="ionwave.net", max_rate=0.33, warmup_rate=0.30, warmup_requests=25, breaker_sleep_s=20.0)
+    # IonWave enforces ~20 req/min across *.ionwave.net SourcingEvents.aspx; pace at ~3.2s per tenant
     now_iso = _now_utc().isoformat()
+    consecutive_throttled = 0
 
     for src in sources:
         t0 = _now_utc()
         host = f"{src.tenant_slug}.ionwave.net"
+        gov = RateGovernor(host=host, max_rate=0.33, warmup_rate=0.30, warmup_requests=10, breaker_sleep_s=3.0)
+        time.sleep(3.2)
         sess = requests.Session()
         sess.headers.update({"User-Agent": BROWSER_UA})
 
@@ -184,6 +187,7 @@ def ingest_ionwave_sources(
                             }
                         )
         except ThrottleHalt:
+            consecutive_throttled += 1
             receipts.append(
                 SourceRunReceipt(
                     source_uid=src.source_uid,
@@ -191,13 +195,18 @@ def ingest_ionwave_sources(
                     completed_at=_now_utc(),
                     status="throttled",
                     http_status=last_http,
-                    error_detail="ThrottleHalt tripped on ionwave.net",
+                    error_detail=f"ThrottleHalt tripped on {host}",
                 )
             )
-            break
+            if consecutive_throttled >= 3:
+                break
+            time.sleep(10.0)
+            continue
         except Exception as exc:  # noqa: BLE001
             status = "http_error"
             err_msg = f"{type(exc).__name__}: {exc}"
+
+        consecutive_throttled = 0
 
         receipts.append(
             SourceRunReceipt(

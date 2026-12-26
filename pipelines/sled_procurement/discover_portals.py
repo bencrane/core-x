@@ -12,6 +12,7 @@ Discovers and registers active public procurement sources into `ops.sled_sources
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 import requests
@@ -597,20 +598,13 @@ def discover_bonfire_portals(*, verify_live: bool = True, max_verify: int = 220)
         print(f"[discover:bonfire] urlscan skipped: {exc}", flush=True)
 
     specs: list[SourceSpec] = []
-    gov = RateGovernor(
-        host="bonfirehub.com",
-        max_rate=0.5,
-        warmup_rate=0.5,
-        warmup_requests=30,
-        breaker_sleep_s=15.0,
-        breaker_consecutive=25,
-    )
     sess = requests.Session()
     sess.headers.update({"User-Agent": BROWSER_UA, "Accept": "application/json"})
 
-    # Put passive-DNS / CT discovered slugs first, followed by candidate roster
-    ordered_slugs = sorted(slug_meta.keys(), key=lambda k: (0 if slug_meta[k][0] is None else 1, k))
+    # Check high-capex curated metro authorities, counties, and cities first, then CT/DNS slugs
+    ordered_slugs = sorted(slug_meta.keys(), key=lambda k: (0 if slug_meta[k][0] is not None else 1, k))
     checked = 0
+    consecutive_429 = 0
     for slug in ordered_slugs:
         if slug == "utah":
             # Tracked explicitly under PHASE1_STATE_ROLLUP_SPECS (state:ut_bonfire)
@@ -624,16 +618,33 @@ def discover_bonfire_portals(*, verify_live: bool = True, max_verify: int = 220)
 
         checked += 1
         api_url = f"https://{slug}.bonfirehub.com/PublicPortal/getOpenPublicOpportunitiesSectionData"
+        tenant_gov = RateGovernor(
+            host=f"{slug}.bonfirehub.com",
+            max_rate=0.5,
+            warmup_rate=0.5,
+            warmup_requests=5,
+            breaker_sleep_s=1.0,
+        )
+        time.sleep(1.4)
         try:
-            resp = governed_call(gov, lambda _u=api_url: sess.get(_u, timeout=(5, 12)))
+            resp = governed_call(tenant_gov, lambda _u=api_url: sess.get(_u, timeout=(5, 12)))
         except ThrottleHalt:
-            print("[discover:bonfire] ThrottleHalt tripped; stopping verification cleanly.", flush=True)
-            break
+            consecutive_429 += 1
+            if consecutive_429 >= 3:
+                print("[discover:bonfire] repeated 429/403 across tenants; stopping verification cleanly.", flush=True)
+                break
+            continue
         except requests.RequestException:
             continue
 
+        if resp.status_code == 429:
+            consecutive_429 += 1
+            if consecutive_429 >= 2:
+                break
+            continue
         if resp.status_code != 200:
             continue
+        consecutive_429 = 0
         ctype = (resp.headers.get("content-type") or "").lower()
         if "json" not in ctype and not resp.text.lstrip().startswith("{"):
             continue
@@ -837,14 +848,28 @@ def discover_socrata_catalog_specs() -> list[SourceSpec]:
     return list(specs.values())
 
 
-def run_portal_discovery(*, verify_bonfire: bool = True, max_bonfire_verify: int = 220) -> dict[str, Any]:
-    """Execute full national Phase 1 + Phase 2 portal discovery & seed ops.sled_sources."""
+def run_portal_discovery(
+    *,
+    verify_bonfire: bool = True,
+    max_bonfire_verify: int = 220,
+    max_civicplus_probe: int = 4_800,
+) -> dict[str, Any]:
+    """Execute full national Phase 1 + Phase 2 + Phase 3 portal discovery & seed ops.sled_sources."""
+    from pipelines.sled_procurement.civicplus import discover_civicplus_portals
+    from pipelines.sled_procurement.ledger import load_enabled_sources
     from pipelines.sled_procurement.phase2_catalog import (
         PHASE2_STATE_DOT_SPECS,
         PHASE2_STATE_ROLLUP_SPECS,
         discover_ionwave_portals,
         discover_publicpurchase_portals,
     )
+    from pipelines.sled_procurement.special_authorities import PHASE3_SPECIAL_AUTHORITY_SPECS
+
+    existing_cp_domains = {
+        s.tenant_slug.lower()
+        for s in load_enabled_sources(("civicplus",))
+        if s.tenant_slug
+    }
 
     all_specs: dict[str, SourceSpec] = {}
     for s in PHASE1_STATE_DOT_SPECS:
@@ -855,6 +880,8 @@ def run_portal_discovery(*, verify_bonfire: bool = True, max_bonfire_verify: int
         all_specs[s.source_uid] = s
     for s in PHASE2_STATE_ROLLUP_SPECS:
         all_specs[s.source_uid] = s
+    for s in PHASE3_SPECIAL_AUTHORITY_SPECS:
+        all_specs[s.source_uid] = s
     for s in discover_socrata_catalog_specs():
         all_specs[s.source_uid] = s
     for s in discover_bonfire_portals(verify_live=verify_bonfire, max_verify=max_bonfire_verify):
@@ -862,6 +889,8 @@ def run_portal_discovery(*, verify_bonfire: bool = True, max_bonfire_verify: int
     for s in discover_ionwave_portals(max_verify=120):
         all_specs[s.source_uid] = s
     for s in discover_publicpurchase_portals():
+        all_specs[s.source_uid] = s
+    for s in discover_civicplus_portals(existing_domains=existing_cp_domains, max_probe=max_civicplus_probe):
         all_specs[s.source_uid] = s
     for s in discover_cdx_portals():
         all_specs[s.source_uid] = s

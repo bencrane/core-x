@@ -46,10 +46,11 @@ _SECTOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "construction_civil",
         re.compile(
             r"\b(highway|roadway|bridge|culvert|paving|asphalt|resurfacing|earthwork|excavat|"
-            r"grading|trench|stormwater|water main|force main|sanitary sewer|wastewater|"
+            r"grading|trench|stormwater|water main|waterline|force main|sanitary sewer|sewer line|wastewater|"
             r"interceptor|lift station|pump station|dredg|levee|dam |runway|taxiway|apron|"
             r"wharf|pier|pile driving|retaining wall|concrete|sidewalk|curb|gutter|intersection|"
-            r"roundabout|streetscape|sitework|demolition|tunnel|railroad|trackwork|heavy civil|"
+            r"roundabout|streetscape|street improvement|road improvement|drainage improvement|"
+            r"sitework|demolition|tunnel|railroad|trackwork|heavy civil|"
             r"general construction|public works construction)\b",
             re.I,
         ),
