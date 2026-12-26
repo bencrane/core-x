@@ -838,15 +838,30 @@ def discover_socrata_catalog_specs() -> list[SourceSpec]:
 
 
 def run_portal_discovery(*, verify_bonfire: bool = True, max_bonfire_verify: int = 220) -> dict[str, Any]:
-    """Execute full national Phase 1 portal discovery & seed ops.sled_sources."""
+    """Execute full national Phase 1 + Phase 2 portal discovery & seed ops.sled_sources."""
+    from pipelines.sled_procurement.phase2_catalog import (
+        PHASE2_STATE_DOT_SPECS,
+        PHASE2_STATE_ROLLUP_SPECS,
+        discover_ionwave_portals,
+        discover_publicpurchase_portals,
+    )
+
     all_specs: dict[str, SourceSpec] = {}
     for s in PHASE1_STATE_DOT_SPECS:
         all_specs[s.source_uid] = s
+    for s in PHASE2_STATE_DOT_SPECS:
+        all_specs[s.source_uid] = s
     for s in PHASE1_STATE_ROLLUP_SPECS:
+        all_specs[s.source_uid] = s
+    for s in PHASE2_STATE_ROLLUP_SPECS:
         all_specs[s.source_uid] = s
     for s in discover_socrata_catalog_specs():
         all_specs[s.source_uid] = s
     for s in discover_bonfire_portals(verify_live=verify_bonfire, max_verify=max_bonfire_verify):
+        all_specs[s.source_uid] = s
+    for s in discover_ionwave_portals(max_verify=120):
+        all_specs[s.source_uid] = s
+    for s in discover_publicpurchase_portals():
         all_specs[s.source_uid] = s
     for s in discover_cdx_portals():
         all_specs[s.source_uid] = s

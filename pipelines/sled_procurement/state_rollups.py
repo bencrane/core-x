@@ -1145,7 +1145,9 @@ def _ingest_spa_state_portals_playwright(
 def ingest_state_rollup_sources(
     sources: list[SourceSpec],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[SourceRunReceipt]]:
-    """Run all configured Phase 1 State Roll-Up Portal adapters."""
+    """Run all configured Phase 1 + Phase 2 State Roll-Up Portal adapters (17 state portals)."""
+    from pipelines.sled_procurement.phase2_state_rollups import ingest_phase2_state_rollups
+
     solicitations: list[dict[str, Any]] = []
     bidders: list[dict[str, Any]] = []
     receipts: list[SourceRunReceipt] = []
@@ -1179,5 +1181,9 @@ def ingest_state_rollup_sources(
         s_rows, recs = _ingest_spa_state_portals_playwright(tx_src, ca_src)
         solicitations.extend(s_rows)
         receipts.extend(recs)
+
+    p2_sols, p2_recs = ingest_phase2_state_rollups(by_uid)
+    solicitations.extend(p2_sols)
+    receipts.extend(p2_recs)
 
     return solicitations, bidders, receipts
