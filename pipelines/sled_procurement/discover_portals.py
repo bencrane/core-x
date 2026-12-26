@@ -852,7 +852,7 @@ def run_portal_discovery(
     *,
     verify_bonfire: bool = True,
     max_bonfire_verify: int = 220,
-    max_civicplus_probe: int = 4_800,
+    max_civicplus_probe: int = 12_000,
 ) -> dict[str, Any]:
     """Execute full national Phase 1 + Phase 2 + Phase 3 portal discovery & seed ops.sled_sources."""
     from pipelines.sled_procurement.civicplus import discover_civicplus_portals

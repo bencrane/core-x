@@ -11,11 +11,13 @@ PORTALS_DATASET = "sled_agency_portals"
 SOLICITATIONS_DATASET = "sled_solicitations"
 PAY_ITEMS_DATASET = "state_dot_pay_items"
 BIDDERS_DATASET = "sled_bidders_and_awards"
+DOCS_DATASET = "sled_solicitation_documents"
 
 PORTALS_URI = ACTIVE_BASE + PORTALS_DATASET + "/"
 SOLICITATIONS_URI = ACTIVE_BASE + SOLICITATIONS_DATASET + "/"
 PAY_ITEMS_URI = ACTIVE_BASE + PAY_ITEMS_DATASET + "/"
 BIDDERS_URI = ACTIVE_BASE + BIDDERS_DATASET + "/"
+DOCS_URI = ACTIVE_BASE + DOCS_DATASET + "/"
 
 LEDGER_BATCH_TABLE = "sled_batch_runs"
 FEED_NAME = "sled_procurement"
@@ -49,6 +51,9 @@ PAY_ITEMS_BITMAP_COLS = ("source_uid", "state", "unit_of_measure")
 
 BIDDERS_BTREE_COLS = ("record_uid", "solicitation_uid", "normalized_company_name", "event_date")
 BIDDERS_BITMAP_COLS = ("source_uid", "state", "record_kind", "company_state")
+
+DOCS_BTREE_COLS = ("doc_uid", "solicitation_uid", "posted_or_amended_date")
+DOCS_BITMAP_COLS = ("source_uid", "adapter_family", "state", "broad_sector", "doc_role", "file_format")
 
 
 def typed_solicitations_sql(source_table: str) -> str:
@@ -170,4 +175,29 @@ def typed_bidders_sql(source_table: str) -> str:
       AND company_name IS NOT NULL
       AND TRIM(CAST(company_name AS VARCHAR)) <> ''
     QUALIFY row_number() OVER (PARTITION BY CAST(record_uid AS VARCHAR) ORDER BY ingested_at DESC) = 1
+    """
+
+
+def typed_solicitation_docs_sql(source_table: str) -> str:
+    """Deterministic DuckDB SQL projection casting harvested bid-packet, pricing-sheet, and addendum links."""
+    return f"""
+    SELECT
+        CAST(doc_uid AS VARCHAR)                        AS doc_uid,
+        CAST(solicitation_uid AS VARCHAR)               AS solicitation_uid,
+        CAST(source_uid AS VARCHAR)                     AS source_uid,
+        CAST(adapter_family AS VARCHAR)                 AS adapter_family,
+        NULLIF(UPPER(TRIM(CAST(state AS VARCHAR))), '') AS state,
+        COALESCE(NULLIF(TRIM(CAST(broad_sector AS VARCHAR)), ''), 'other') AS broad_sector,
+        COALESCE(NULLIF(TRIM(CAST(doc_role AS VARCHAR)), ''), 'rfp_or_bid_packet') AS doc_role,
+        COALESCE(NULLIF(LOWER(TRIM(CAST(file_format AS VARCHAR))), ''), 'html_portal') AS file_format,
+        NULLIF(SUBSTR(TRIM(CAST(doc_title AS VARCHAR)), 1, 500), '') AS doc_title,
+        CAST(doc_url AS VARCHAR)                        AS doc_url,
+        TRY_CAST(posted_or_amended_date AS DATE)        AS posted_or_amended_date,
+        COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) AS ingested_at
+    FROM {source_table}
+    WHERE doc_uid IS NOT NULL
+      AND TRIM(CAST(doc_uid AS VARCHAR)) <> ''
+      AND doc_url IS NOT NULL
+      AND TRIM(CAST(doc_url AS VARCHAR)) <> ''
+    QUALIFY row_number() OVER (PARTITION BY CAST(doc_uid AS VARCHAR) ORDER BY ingested_at DESC) = 1
     """

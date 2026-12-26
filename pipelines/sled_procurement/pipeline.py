@@ -31,6 +31,7 @@ from pipelines._shared.public_ingest_common import (
     r2_storage_options,
     utc_watermark,
 )
+from pipelines.sled_procurement.bid_packets import enrich_open_solicitations_and_extract_documents
 from pipelines.sled_procurement.civicplus import ingest_civicplus_sources
 from pipelines.sled_procurement.discover_portals import run_portal_discovery
 from pipelines.sled_procurement.ionwave_and_publicpurchase import (
@@ -54,6 +55,10 @@ from pipelines.sled_procurement.schemas import (
     BIDDERS_BTREE_COLS,
     BIDDERS_DATASET,
     BIDDERS_URI,
+    DOCS_BITMAP_COLS,
+    DOCS_BTREE_COLS,
+    DOCS_DATASET,
+    DOCS_URI,
     FEED_NAME,
     LEDGER_BATCH_TABLE,
     PAY_ITEMS_BITMAP_COLS,
@@ -68,6 +73,7 @@ from pipelines.sled_procurement.schemas import (
     SOLICITATIONS_URI,
     typed_bidders_sql,
     typed_pay_items_sql,
+    typed_solicitation_docs_sql,
     typed_solicitations_sql,
 )
 from pipelines.sled_procurement.special_authorities import ingest_special_authority_sources
@@ -210,6 +216,21 @@ BIDDER_COLS: tuple[str, ...] = (
     "is_apparent_low_or_winner",
     "event_date",
     "raw_json",
+    "ingested_at",
+)
+
+DOC_COLS: tuple[str, ...] = (
+    "doc_uid",
+    "solicitation_uid",
+    "source_uid",
+    "adapter_family",
+    "state",
+    "broad_sector",
+    "doc_role",
+    "file_format",
+    "doc_title",
+    "doc_url",
+    "posted_or_amended_date",
     "ingested_at",
 )
 
@@ -371,6 +392,9 @@ def execute_phase1_ingest(
         if not all_solicitations:
             raise RuntimeError("Zero solicitations collected across all SLED & State DOT streams")
 
+        # 5b. Phase 5 All-Vertical Bid-Packet, Buyer-Contact & Commodity-Code Enrichment
+        all_docs = enrich_open_solicitations_and_extract_documents(all_solicitations)
+
         # 6. Record granular per-source execution receipts & silent-zero checks in HQX Postgres
         receipt_summary = record_source_receipts(
             all_receipts,
@@ -431,11 +455,27 @@ def execute_phase1_ingest(
                 stage_root=stage,
             )
 
+        doc_rows = 0
+        doc_idxs: list[str] = []
+        if all_docs:
+            doc_jsonl = os.path.join(stage, "solicitation_docs.jsonl")
+            _write_jsonl(all_docs, doc_jsonl, DOC_COLS)
+            doc_rows, doc_idxs = _merge_and_publish_dataset(
+                con,
+                jsonl_path=doc_jsonl,
+                table_alias="t_doc",
+                typed_sql_fn=typed_solicitation_docs_sql,
+                uri=DOCS_URI,
+                btree_cols=DOCS_BTREE_COLS,
+                bitmap_cols=DOCS_BITMAP_COLS,
+                stage_root=stage,
+            )
+
         portal_rows, portal_idxs = mirror_sources_to_r2_lance(stage_root=stage)
 
         wm_full = (
             f"{wm} portals={portal_rows} sols={total_sol_rows} "
-            f"pay_items={pay_rows} bidders={bidder_rows} receipts={receipt_summary}"
+            f"pay_items={pay_rows} bidders={bidder_rows} docs={doc_rows} receipts={receipt_summary}"
         )
         ledger_finish(
             LEDGER_BATCH_TABLE,
@@ -453,6 +493,7 @@ def execute_phase1_ingest(
             (PORTALS_DATASET, PORTALS_URI, portal_rows, portal_idxs),
             (PAY_ITEMS_DATASET, PAY_ITEMS_URI, pay_rows, pay_idxs),
             (BIDDERS_DATASET, BIDDERS_URI, bidder_rows, bidder_idxs),
+            (DOCS_DATASET, DOCS_URI, doc_rows, doc_idxs),
         ):
             sub_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, ds_name, ds_uri)
             ledger_finish(
@@ -477,6 +518,7 @@ def execute_phase1_ingest(
                 SOLICITATIONS_DATASET: total_sol_rows,
                 PAY_ITEMS_DATASET: pay_rows,
                 BIDDERS_DATASET: bidder_rows,
+                DOCS_DATASET: doc_rows,
             },
             "receipt_summary": receipt_summary,
         }
