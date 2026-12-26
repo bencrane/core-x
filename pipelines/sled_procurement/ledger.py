@@ -82,6 +82,13 @@ CREATE INDEX IF NOT EXISTS idx_sled_source_runs_source_time
     ON ops.sled_source_runs (source_uid, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sled_source_runs_batch
     ON ops.sled_source_runs (batch_run_id);
+
+CREATE TABLE IF NOT EXISTS ops.sled_civicplus_probes (
+    domain          text PRIMARY KEY,
+    probed_at       timestamptz NOT NULL DEFAULT now(),
+    http_status     int,
+    is_civicplus    boolean NOT NULL DEFAULT false
+);
 """
 
 
@@ -137,6 +144,45 @@ def ensure_sled_ledgers() -> None:
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute(SLED_LEDGER_DDL)
         conn.commit()
+
+
+def load_probed_civicplus_domains() -> set[str]:
+    """Return all `.gov` domains already fingerprinted for CivicPlus `/Bids.aspx`."""
+    import psycopg
+
+    dsn = _dsn()
+    if not dsn:
+        return set()
+    ensure_sled_ledgers()
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("SELECT domain FROM ops.sled_civicplus_probes")
+        return {str(r[0]).lower() for r in cur.fetchall() if r[0]}
+
+
+def record_civicplus_probes(probe_results: list[tuple[str, int | None, bool]]) -> int:
+    """Persist CivicPlus domain-fingerprinting outcomes so non-CivicPlus `.gov` hosts are not re-probed."""
+    import psycopg
+
+    if not probe_results:
+        return 0
+    dsn = _dsn()
+    if not dsn:
+        return 0
+    ensure_sled_ledgers()
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO ops.sled_civicplus_probes (domain, probed_at, http_status, is_civicplus)
+            VALUES (%s, now(), %s, %s)
+            ON CONFLICT (domain) DO UPDATE SET
+                probed_at    = now(),
+                http_status  = EXCLUDED.http_status,
+                is_civicplus = EXCLUDED.is_civicplus
+            """,
+            probe_results,
+        )
+        conn.commit()
+    return len(probe_results)
 
 
 def upsert_sources(specs: list[SourceSpec]) -> int:

@@ -26,7 +26,12 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from pipelines._lib.rate_governor import BROWSER_UA
-from pipelines.sled_procurement.ledger import SourceRunReceipt, SourceSpec
+from pipelines.sled_procurement.ledger import (
+    SourceRunReceipt,
+    SourceSpec,
+    load_probed_civicplus_domains,
+    record_civicplus_probes,
+)
 from pipelines.sled_procurement.normalize import (
     classify_broad_sector,
     compute_dedup_cluster_key,
@@ -162,19 +167,21 @@ def _stratified_domain_candidates(
     return selected
 
 
-def _probe_single_civicplus_domain(row: dict[str, str]) -> SourceSpec | None:
+def _probe_single_civicplus_domain(row: dict[str, str]) -> tuple[str, int | None, SourceSpec | None]:
     """Send at most 1 GET request to a municipal/county `.gov` domain's `/Bids.aspx` endpoint."""
     dom = (row.get("Domain name") or "").strip().lower()
     if not dom:
-        return None
+        return "", None, None
     hdrs = {
         "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
+    last_code: int | None = None
     for base in (f"https://www.{dom}", f"https://{dom}"):
         url = f"{base}/Bids.aspx"
         try:
             resp = requests.get(url, headers=hdrs, timeout=(3.0, 5.5), allow_redirects=True)
+            last_code = resp.status_code
         except requests.RequestException:
             # Try bare domain if www.<dom> failed DNS/TLS
             continue
@@ -185,32 +192,37 @@ def _probe_single_civicplus_domain(row: dict[str, str]) -> SourceSpec | None:
             state = normalize_state(row.get("State"))
             jlevel, atype = _map_cisa_domain_meta(row.get("Domain type") or "", org)
             final_u = resp.url if "/bids.aspx" in resp.url.lower() else url
-            return SourceSpec(
-                source_uid=f"civicplus:{dom}",
-                adapter_family="civicplus",
-                tenant_slug=dom,
-                agency_name=f"{org} (CivicPlus Bids)"[:240],
-                normalized_agency_name=py_name_norm(org),
-                jurisdiction_level=jlevel,
-                authority_type=atype,
-                state=state,
-                county_fips=None,
-                city=city,
-                portal_url=final_u,
+            return (
+                dom,
+                resp.status_code,
+                SourceSpec(
+                    source_uid=f"civicplus:{dom}",
+                    adapter_family="civicplus",
+                    tenant_slug=dom,
+                    agency_name=f"{org} (CivicPlus Bids)"[:240],
+                    normalized_agency_name=py_name_norm(org),
+                    jurisdiction_level=jlevel,
+                    authority_type=atype,
+                    state=state,
+                    county_fips=None,
+                    city=city,
+                    portal_url=final_u,
+                ),
             )
         # Got a definitive HTTP response (404, 403, non-CivicPlus homepage redirect); do not re-hit host
         break
-    return None
+    return dom, last_code, None
 
 
 def discover_civicplus_portals(
     *,
     existing_domains: set[str] | None = None,
-    max_probe: int = 4_800,
-    max_workers: int = 28,
+    max_probe: int = 10_000,
+    max_workers: int = 36,
 ) -> list[SourceSpec]:
-    """Sweep CISA local-government `.gov` domains to discover and verify live CivicPlus `/Bids.aspx` portals."""
-    known = set(existing_domains or set())
+    """Sweep all remaining unprobed CISA local-government `.gov` domains to discover and verify
+    live CivicPlus `/Bids.aspx` portals, persisting probe outcomes in `ops.sled_civicplus_probes`."""
+    known = set(existing_domains or set()) | load_probed_civicplus_domains()
     try:
         resp = requests.get(CISA_DOTGOV_CSV_URL, headers={"User-Agent": BROWSER_UA}, timeout=25)
         resp.raise_for_status()
@@ -221,18 +233,23 @@ def discover_civicplus_portals(
 
     candidates = _stratified_domain_candidates(cisa_rows, known, max_probe=max_probe)
     if not candidates:
+        print(f"[discover:civicplus] 0 unprobed CISA local .gov domains remaining (cached={len(known):,})", flush=True)
         return []
 
     discovered: list[SourceSpec] = []
+    probe_ledger_rows: list[tuple[str, int | None, bool]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for spec in pool.map(_probe_single_civicplus_domain, candidates):
+        for dom, http_code, spec in pool.map(_probe_single_civicplus_domain, candidates):
+            if dom:
+                probe_ledger_rows.append((dom, http_code, spec is not None))
             if spec is not None:
                 discovered.append(spec)
 
+    record_civicplus_probes(probe_ledger_rows)
     states_hit = len({s.state for s in discovered if s.state})
     print(
-        f"[discover:civicplus] probed {len(candidates):,} CISA .gov domains -> "
-        f"verified {len(discovered):,} live CivicPlus /Bids.aspx portals across {states_hit} states",
+        f"[discover:civicplus] probed {len(candidates):,} new CISA .gov domains -> "
+        f"verified {len(discovered):,} new CivicPlus /Bids.aspx portals across {states_hit} states",
         flush=True,
     )
     return discovered

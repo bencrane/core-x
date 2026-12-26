@@ -1,8 +1,8 @@
 # Strategic Plan & Ingest Directive: National SLED Procurement & State DOT Letting Plane (`core-x` -> R2 Lance v2.1)
 
-**Status:** Phases 1–4 Complete & Live on Modal (`sled-procurement-pipelines`) & R2 Lance v2.1 (`1,757` portals across `51/51` State DOTs + DC, `51/51` State Central Procurement Portals + DC, `55` Standalone Megaproject Authorities, `697` CivicPlus `/Bids.aspx` local governments across `50` states, `36` Jaggaer ERP portals, `47` IonWave, `39` Socrata, `33` PublicPurchase, `23` Bonfire, `311` PlanetBids, `414` OpenGov; `219,423` solicitations [`34,920` open]; `14,717` DOT pay items; `144,952` bidder & award rows)
+**Status:** Phases 1–5 Complete & Live on Modal (`sled-procurement-pipelines`) & R2 Lance v2.1 (`2,650` portals across `51/51` State DOTs + DC, `51/51` State Central Portals + DC, `55` Megaproject Authorities, `1,590` CivicPlus local governments across `50` states, `36` Jaggaer ERPs, `47` IonWave, `39` Socrata, `33` PublicPurchase, `23` Bonfire, `311` PlanetBids, `414` OpenGov; `220,811` solicitations [`36,308` open]; `14,717` DOT pay items; `144,952` bidder & award rows; `5,026` bid documents in `sled_solicitation_documents`)
 **Created:** 2026-12-25
-**Updated:** 2026-12-25 (Phase 4 Verified)
+**Updated:** 2026-12-26 (Phase 5 Verified — see `2026-12-26-SLED_PHASE5_TO_8_CAPTURE_AND_BID_DESK_PLAN.md`)
 **Target Repo:** `/Users/benjamincrane/core-x` (Gen-3 brand-neutral data & compute plane)
 **First Downstream Consumer:** `/Users/benjamincrane/equipment-work-hq` (heavy-iron construction slice projected read-only from R2; zero brand coupling inside `core-x`)
 
@@ -377,4 +377,7 @@ Once the four R2 Lance v2.1 datasets are live in `s3://data-sink/active/`, updat
 
 ### Phase 4: Shared Enterprise ERP Drivers & Demand-Pulled Additions
 * Shared vendor-family engines (`Periscope BuySpeed`, `Jaggaer / SciQuest`, `CGI Advantage VSS`) for remaining state-agency-only procurement portals to expand non-construction multi-brand verticals (IT, healthcare, facilities, fleet).
+
+### Phases 5–8: All-Vertical Bid-Packet Harvesting, Recompete Radar, Vendor Graph & Winnability Mart
+* See companion directive `docs/plans/2026-12-26-SLED_PHASE5_TO_8_CAPTURE_AND_BID_DESK_PLAN.md` for Phases 5 through 8 (`sled_solicitation_documents`, `sled_active_and_expiring_contracts`, `sled_vendor_profiles`, and `sled_opportunity_intelligence`).
 * Onboard bespoke county pages strictly when pulled by active customer geographic demand, never via speculative rural crawling.
