@@ -1,8 +1,8 @@
 # Strategic Plan & Execution Directive: National SLED & GovCon Capture, Incumbency & Bid-Execution Plane (Phases 5–8)
 
-**Status:** Phase 5 Complete & Live on Modal (`sled-procurement-pipelines`) & R2 Lance v2.1 (`2,650` portals incl. `1,590` verified CivicPlus local governments across `12,697` CISA `.gov` probes; `220,811` solicitations [`36,308` open; `5,321` with buyer contacts]; `5,026` harvested documents in `sled_solicitation_documents`); Phases 6–8 Ready for Execution
+**Status:** Phases 5–6 Complete & Live on Modal (`sled-procurement-pipelines`) & R2 Lance v2.1 (`2,650` portals; `220,868` solicitations; `41,222` multi-state DOT pay items across `TX, MI, HI, NC`; `153,753` planholders, ranked bid-tab bidders & awardees; `5,257` harvested bid documents; `40,504` active & expiring term contracts [`7,294` expiring in `0–180d`, `11,003` in `181–365d`] in `sled_active_and_expiring_contracts`); Phases 7–8 Ready for Execution
 **Created:** 2026-12-26
-**Updated:** 2026-12-26 (Phase 5 Verified)
+**Updated:** 2026-12-26 (Phase 6 Verified)
 **Target Repo:** `/Users/benjamincrane/core-x` (Gen-3 brand-neutral data & compute plane -> Cloudflare R2 Lance v2.1)
 **Prerequisite Baseline:** Phases 1–4 Complete (`PR #1396`–`#1399`; `1,757` registered portals across `51/51` State DOTs + DC, `51/51` State Central Portals + DC, `55` Megaproject Special Authorities, `697` CivicPlus local governments, `36` Jaggaer ERPs, `47` IonWave, `39` Socrata, `33` PublicPurchase, `23` Bonfire, `311` PlanetBids, `414` OpenGov; `219,423` solicitations [`34,920` open] across all industries)
 

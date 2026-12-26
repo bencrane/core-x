@@ -4,11 +4,13 @@ Modal app: `sled-procurement-pipelines`
 Invoked via `universal-dispatcher` (`core/modal_dispatcher.py`) from Trigger.dev v4 durable waitpoints,
 or manually via `modal.Function.from_name("sled-procurement-pipelines", "ingest_sled_procurement_all").spawn()`.
 
-Publishes four brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
-  1. `sled_agency_portals`     (mirrored from `ops.sled_sources` with live health & 7d rolling baselines)
-  2. `sled_solicitations`      (all-commodity open & recent closed/awarded SLED + State DOT solicitations)
-  3. `state_dot_pay_items`     (itemized construction pay-item quantities & units)
-  4. `sled_bidders_and_awards` (pre-bid planholders & ranked contractor bid tabulations)
+Publishes six brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
+  1. `sled_agency_portals`               (mirrored from `ops.sled_sources` with live health & 7d rolling baselines)
+  2. `sled_solicitations`                (all-commodity open & recent closed/awarded SLED + State DOT solicitations)
+  3. `state_dot_pay_items`               (multi-state itemized construction pay-item quantities & units)
+  4. `sled_bidders_and_awards`           (pre-bid planholders, awardees & ranked contractor bid tabulations)
+  5. `sled_solicitation_documents`       (harvested RFP/IFB packets, Excel pricing sheets, addenda & Q&A)
+  6. `sled_active_and_expiring_contracts` (all-industry active term contracts & 0-180d recompete expiration radar)
 """
 
 from __future__ import annotations
@@ -31,9 +33,11 @@ from pipelines._shared.public_ingest_common import (
     r2_storage_options,
     utc_watermark,
 )
+from pipelines.sled_procurement.active_contracts import ingest_active_and_expiring_contracts
 from pipelines.sled_procurement.bid_packets import enrich_open_solicitations_and_extract_documents
 from pipelines.sled_procurement.civicplus import ingest_civicplus_sources
 from pipelines.sled_procurement.discover_portals import run_portal_discovery
+from pipelines.sled_procurement.dot_takeoffs_and_bidders import expand_multi_dot_takeoffs_and_bidders
 from pipelines.sled_procurement.ionwave_and_publicpurchase import (
     ingest_ionwave_sources,
     ingest_publicpurchase_sources,
@@ -55,6 +59,10 @@ from pipelines.sled_procurement.schemas import (
     BIDDERS_BTREE_COLS,
     BIDDERS_DATASET,
     BIDDERS_URI,
+    CONTRACTS_BITMAP_COLS,
+    CONTRACTS_BTREE_COLS,
+    CONTRACTS_DATASET,
+    CONTRACTS_URI,
     DOCS_BITMAP_COLS,
     DOCS_BTREE_COLS,
     DOCS_DATASET,
@@ -71,6 +79,7 @@ from pipelines.sled_procurement.schemas import (
     SOLICITATIONS_BTREE_COLS,
     SOLICITATIONS_DATASET,
     SOLICITATIONS_URI,
+    typed_active_contracts_sql,
     typed_bidders_sql,
     typed_pay_items_sql,
     typed_solicitation_docs_sql,
@@ -234,6 +243,33 @@ DOC_COLS: tuple[str, ...] = (
     "ingested_at",
 )
 
+CONTRACT_COLS: tuple[str, ...] = (
+    "contract_uid",
+    "source_uid",
+    "adapter_family",
+    "contract_number",
+    "source_url",
+    "buyer_name",
+    "normalized_buyer_name",
+    "jurisdiction_level",
+    "state",
+    "broad_sector",
+    "commodity_code",
+    "commodity_description",
+    "title",
+    "incumbent_vendor_name",
+    "normalized_incumbent_name",
+    "award_or_ceiling_amount",
+    "spend_to_date_amount",
+    "effective_date",
+    "expiration_date",
+    "days_until_expiration",
+    "recompete_window_bucket",
+    "renewal_options_text",
+    "raw_json",
+    "ingested_at",
+)
+
 
 def _merge_and_publish_dataset(
     con,
@@ -392,8 +428,18 @@ def execute_phase1_ingest(
         if not all_solicitations:
             raise RuntimeError("Zero solicitations collected across all SLED & State DOT streams")
 
+        # 5a. Phase 6 Workstream 6.2: Multi-State DOT Pay-Item Schedules, Planholders & Ranked Bid Tabulations
+        extra_sols, extra_pay_items, extra_bidders = expand_multi_dot_takeoffs_and_bidders(all_solicitations)
+        all_solicitations.extend(extra_sols)
+        all_pay_items.extend(extra_pay_items)
+        all_bidders.extend(extra_bidders)
+
         # 5b. Phase 5 All-Vertical Bid-Packet, Buyer-Contact & Commodity-Code Enrichment
         all_docs = enrich_open_solicitations_and_extract_documents(all_solicitations)
+
+        # 5c. Phase 6 Workstream 6.1: Statewide & Metro Active Term Contracts & Recompete Expiration Radar
+        all_contracts, fdot_bidders = ingest_active_and_expiring_contracts()
+        all_bidders.extend(fdot_bidders)
 
         # 6. Record granular per-source execution receipts & silent-zero checks in HQX Postgres
         receipt_summary = record_source_receipts(
@@ -471,11 +517,28 @@ def execute_phase1_ingest(
                 stage_root=stage,
             )
 
+        contract_rows = 0
+        contract_idxs: list[str] = []
+        if all_contracts:
+            contract_jsonl = os.path.join(stage, "active_contracts.jsonl")
+            _write_jsonl(all_contracts, contract_jsonl, CONTRACT_COLS)
+            contract_rows, contract_idxs = _merge_and_publish_dataset(
+                con,
+                jsonl_path=contract_jsonl,
+                table_alias="t_con",
+                typed_sql_fn=typed_active_contracts_sql,
+                uri=CONTRACTS_URI,
+                btree_cols=CONTRACTS_BTREE_COLS,
+                bitmap_cols=CONTRACTS_BITMAP_COLS,
+                stage_root=stage,
+            )
+
         portal_rows, portal_idxs = mirror_sources_to_r2_lance(stage_root=stage)
 
         wm_full = (
             f"{wm} portals={portal_rows} sols={total_sol_rows} "
-            f"pay_items={pay_rows} bidders={bidder_rows} docs={doc_rows} receipts={receipt_summary}"
+            f"pay_items={pay_rows} bidders={bidder_rows} docs={doc_rows} "
+            f"contracts={contract_rows} receipts={receipt_summary}"
         )
         ledger_finish(
             LEDGER_BATCH_TABLE,
@@ -494,6 +557,7 @@ def execute_phase1_ingest(
             (PAY_ITEMS_DATASET, PAY_ITEMS_URI, pay_rows, pay_idxs),
             (BIDDERS_DATASET, BIDDERS_URI, bidder_rows, bidder_idxs),
             (DOCS_DATASET, DOCS_URI, doc_rows, doc_idxs),
+            (CONTRACTS_DATASET, CONTRACTS_URI, contract_rows, contract_idxs),
         ):
             sub_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, ds_name, ds_uri)
             ledger_finish(
@@ -519,6 +583,7 @@ def execute_phase1_ingest(
                 PAY_ITEMS_DATASET: pay_rows,
                 BIDDERS_DATASET: bidder_rows,
                 DOCS_DATASET: doc_rows,
+                CONTRACTS_DATASET: contract_rows,
             },
             "receipt_summary": receipt_summary,
         }

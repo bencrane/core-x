@@ -1,8 +1,8 @@
 # Strategic Plan & Ingest Directive: National SLED Procurement & State DOT Letting Plane (`core-x` -> R2 Lance v2.1)
 
-**Status:** Phases 1–5 Complete & Live on Modal (`sled-procurement-pipelines`) & R2 Lance v2.1 (`2,650` portals across `51/51` State DOTs + DC, `51/51` State Central Portals + DC, `55` Megaproject Authorities, `1,590` CivicPlus local governments across `50` states, `36` Jaggaer ERPs, `47` IonWave, `39` Socrata, `33` PublicPurchase, `23` Bonfire, `311` PlanetBids, `414` OpenGov; `220,811` solicitations [`36,308` open]; `14,717` DOT pay items; `144,952` bidder & award rows; `5,026` bid documents in `sled_solicitation_documents`)
+**Status:** Phases 1–6 Complete & Live on Modal (`sled-procurement-pipelines`) & R2 Lance v2.1 (`2,650` portals across `51/51` State DOTs + DC, `51/51` State Central Portals + DC, `55` Megaproject Authorities, `1,590` CivicPlus local governments across `50` states, `36` Jaggaer ERPs, `47` IonWave, `39` Socrata, `33` PublicPurchase, `23` Bonfire, `311` PlanetBids, `414` OpenGov; `220,868` solicitations; `41,222` multi-state DOT pay items; `153,753` bidder, planholder & award rows; `5,257` bid documents; `40,504` active & expiring term contracts in `sled_active_and_expiring_contracts`)
 **Created:** 2026-12-25
-**Updated:** 2026-12-26 (Phase 5 Verified — see `2026-12-26-SLED_PHASE5_TO_8_CAPTURE_AND_BID_DESK_PLAN.md`)
+**Updated:** 2026-12-26 (Phase 6 Verified — see `2026-12-26-SLED_PHASE5_TO_8_CAPTURE_AND_BID_DESK_PLAN.md`)
 **Target Repo:** `/Users/benjamincrane/core-x` (Gen-3 brand-neutral data & compute plane)
 **First Downstream Consumer:** `/Users/benjamincrane/equipment-work-hq` (heavy-iron construction slice projected read-only from R2; zero brand coupling inside `core-x`)
 
