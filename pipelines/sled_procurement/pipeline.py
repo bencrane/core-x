@@ -4,7 +4,7 @@ Modal app: `sled-procurement-pipelines`
 Invoked via `universal-dispatcher` (`core/modal_dispatcher.py`) from Trigger.dev v4 durable waitpoints,
 or manually via `modal.Function.from_name("sled-procurement-pipelines", "ingest_sled_procurement_all").spawn()`.
 
-Publishes seven brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
+Publishes eight brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
   1. `sled_agency_portals`               (mirrored from `ops.sled_sources` with live health & 7d rolling baselines)
   2. `sled_solicitations`                (all-commodity open & recent closed/awarded SLED + State DOT solicitations)
   3. `state_dot_pay_items`               (multi-state itemized construction pay-item quantities & units)
@@ -12,6 +12,7 @@ Publishes seven brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/activ
   5. `sled_solicitation_documents`       (harvested RFP/IFB packets, Excel pricing sheets, addenda & Q&A)
   6. `sled_active_and_expiring_contracts` (all-industry active term contracts & 0-180d recompete expiration radar)
   7. `sled_vendor_profiles`              (cross-spine SLED & SAM/SoS/SBA/FMCSA/OSHA vendor & prospect graph)
+  8. `sled_opportunity_intelligence`     (open opportunity imputed valuation, bidder density & winnability mart)
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from pipelines.sled_procurement.ledger import (
     mirror_sources_to_r2_lance,
     record_source_receipts,
 )
+from pipelines.sled_procurement.opportunity_intelligence import materialize_sled_opportunity_intelligence
 from pipelines.sled_procurement.phase4_erp_and_states import ingest_jaggaer_sources
 from pipelines.sled_procurement.saas_and_open_data import (
     ingest_bonfire_sources,
@@ -70,6 +72,8 @@ from pipelines.sled_procurement.schemas import (
     DOCS_URI,
     FEED_NAME,
     LEDGER_BATCH_TABLE,
+    OPPORTUNITY_INTEL_DATASET,
+    OPPORTUNITY_INTEL_URI,
     PAY_ITEMS_BITMAP_COLS,
     PAY_ITEMS_BTREE_COLS,
     PAY_ITEMS_DATASET,
@@ -544,10 +548,13 @@ def execute_phase1_ingest(
         # 8. Phase 7 Cross-Spine Vendor & Client-Acquisition Graph (`sled_vendor_profiles`)
         vendor_rows, vendor_idxs, vendor_metrics = materialize_sled_vendor_profiles(stage_root=stage)
 
+        # 9. Phase 8 All-Vertical Opportunity Intelligence, Imputed Valuation & Winnability Mart
+        opp_rows, opp_idxs, opp_metrics = materialize_sled_opportunity_intelligence(stage_root=stage)
+
         wm_full = (
             f"{wm} portals={portal_rows} sols={total_sol_rows} "
             f"pay_items={pay_rows} bidders={bidder_rows} docs={doc_rows} "
-            f"contracts={contract_rows} vendors={vendor_rows} receipts={receipt_summary}"
+            f"contracts={contract_rows} vendors={vendor_rows} opps={opp_rows} receipts={receipt_summary}"
         )
         ledger_finish(
             LEDGER_BATCH_TABLE,
@@ -568,6 +575,7 @@ def execute_phase1_ingest(
             (DOCS_DATASET, DOCS_URI, doc_rows, doc_idxs),
             (CONTRACTS_DATASET, CONTRACTS_URI, contract_rows, contract_idxs),
             (VENDOR_PROFILES_DATASET, VENDOR_PROFILES_URI, vendor_rows, vendor_idxs),
+            (OPPORTUNITY_INTEL_DATASET, OPPORTUNITY_INTEL_URI, opp_rows, opp_idxs),
         ):
             sub_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, ds_name, ds_uri)
             ledger_finish(
@@ -595,8 +603,10 @@ def execute_phase1_ingest(
                 DOCS_DATASET: doc_rows,
                 CONTRACTS_DATASET: contract_rows,
                 VENDOR_PROFILES_DATASET: vendor_rows,
+                OPPORTUNITY_INTEL_DATASET: opp_rows,
             },
             "vendor_graph_metrics": vendor_metrics,
+            "opportunity_intel_metrics": opp_metrics,
             "receipt_summary": receipt_summary,
         }
     except Exception as exc:
@@ -707,6 +717,68 @@ def build_sled_vendor_profiles(
         post_trigger_callback(
             trigger_callback_url,
             {"status": status, "feed": VENDOR_PROFILES_DATASET, "rows": rows, "error": err_msg},
+        )
+
+
+@app.function(
+    secrets=MODAL_SECRETS,
+    cpu=4,
+    memory=16384,
+    max_containers=1,
+    timeout=1800,
+    retries=0,
+)
+def build_sled_opportunity_intelligence(
+    trigger_callback_url: str | None = None,
+) -> dict[str, Any]:
+    """Standalone/on-demand Phase 8 opportunity valuation, bidder-density & winnability mart builder."""
+    ensure_sled_ledgers()
+    run_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, OPPORTUNITY_INTEL_DATASET, OPPORTUNITY_INTEL_URI)
+    wm = utc_watermark()
+    status = "error"
+    err_msg: str | None = None
+    rows = 0
+    try:
+        rows, idxs, metrics = materialize_sled_opportunity_intelligence()
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            run_id,
+            feed=FEED_NAME,
+            dataset=OPPORTUNITY_INTEL_DATASET,
+            dataset_uri=OPPORTUNITY_INTEL_URI,
+            status="success",
+            rows_written=rows,
+            indices_built=idxs,
+            watermark=f"{wm} opps={rows} metrics={metrics}",
+        )
+        status = "success"
+        return {
+            "status": "success",
+            "feed": FEED_NAME,
+            "dataset": OPPORTUNITY_INTEL_DATASET,
+            "rows": rows,
+            "indices": idxs,
+            "metrics": metrics,
+        }
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            run_id,
+            feed=FEED_NAME,
+            dataset=OPPORTUNITY_INTEL_DATASET,
+            dataset_uri=OPPORTUNITY_INTEL_URI,
+            status="error",
+            rows_written=0,
+            indices_built=[],
+            watermark=wm,
+            error=err_msg,
+        )
+        raise
+    finally:
+        post_trigger_callback(
+            trigger_callback_url,
+            {"status": status, "feed": OPPORTUNITY_INTEL_DATASET, "rows": rows, "error": err_msg},
         )
 
 
