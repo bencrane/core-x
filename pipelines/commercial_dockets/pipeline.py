@@ -413,19 +413,29 @@ def _fetch_courtlistener_bulk_commercial(stage_dir: str, min_date: str = "2024-0
     dockets_bz2 = os.path.join(stage_dir, "cl_dockets.csv.bz2")
     dockets_csv = os.path.join(stage_dir, "cl_dockets.csv")
 
+    print(f"[commercial_dockets] downloading CourtListener {courts_key} and {dockets_key} ...", flush=True)
     download_to_file(f"{CL_S3_BASE}/{courts_key}", courts_bz2, timeout=(20, 120))
     subprocess.run(["lbzip2", "-d", "-f", "-n", "8", courts_bz2], check=True)
-    download_to_file(f"{CL_S3_BASE}/{dockets_key}", dockets_bz2, timeout=(20, 1500))
-    subprocess.run(["lbzip2", "-d", "-f", "-n", "8", dockets_bz2], check=True)
+    if os.path.exists(courts_bz2):
+        os.unlink(courts_bz2)
 
+    download_to_file(f"{CL_S3_BASE}/{dockets_key}", dockets_bz2, timeout=(20, 1800))
+    print("[commercial_dockets] decompressing dockets.csv.bz2 with lbzip2 -n 8 ...", flush=True)
+    subprocess.run(["lbzip2", "-d", "-f", "-n", "8", dockets_bz2], check=True)
+    if os.path.exists(dockets_bz2):
+        os.unlink(dockets_bz2)
+
+    spill_dir = os.path.join(stage_dir, "cl_spill")
+    os.makedirs(spill_dir, exist_ok=True)
     con = duckdb.connect(":memory:")
     con.execute("PRAGMA threads=8;")
+    con.execute(f"PRAGMA temp_directory='{spill_dir}';")
     nos_sql = ",".join(f"'{c}'" for c in sorted(COMMERCIAL_NOS_CODES))
-    raw_rows = con.execute(
+    cur = con.execute(
         f"""
         WITH target_courts AS (
             SELECT id AS court_id, full_name AS court_name, jurisdiction
-            FROM read_csv('{courts_csv}', all_varchar=true, header=true, quote='"', escape='\\', strict_mode=false, ignore_errors=true)
+            FROM read_csv('{courts_csv}', all_varchar=true, header=true, sep=',', quote='"', escape='\\', strict_mode=false, null_padding=true, parallel=false, ignore_errors=true, sample_size=-1)
             WHERE jurisdiction = 'FD' OR id = 'delch'
         )
         SELECT
@@ -439,7 +449,7 @@ def _fetch_courtlistener_bulk_commercial(stage_dir: str, min_date: str = "2024-0
             d.nature_of_suit,
             d.cause,
             d.slug
-        FROM read_csv('{dockets_csv}', all_varchar=true, header=true, quote='"', escape='\\', strict_mode=false, ignore_errors=true) d
+        FROM read_csv('{dockets_csv}', all_varchar=true, header=true, sep=',', quote='"', escape='\\', strict_mode=false, null_padding=true, parallel=false, ignore_errors=true, sample_size=-1) d
         INNER JOIN target_courts c ON d.court_id = c.court_id
         WHERE TRY_CAST(d.date_filed AS DATE) >= DATE '{min_date}'
           AND (
@@ -448,41 +458,45 @@ def _fetch_courtlistener_bulk_commercial(stage_dir: str, min_date: str = "2024-0
               OR regexp_matches(lower(COALESCE(d.cause, '') || ' ' || COALESCE(d.nature_of_suit, '')), 'breach|contract|fiduciary|trade secret|stockholder|merger|earnout')
           )
         """
-    ).fetchall()
+    )
+
+    out: list[dict[str, Any]] = []
+    while True:
+        chunk = cur.fetchmany(25000)
+        if not chunk:
+            break
+        for did, cid, cname, _jur, dnum, dfiled, case_name, nos, cause, slug in chunk:
+            if not case_name or _NON_COMMERCIAL_EXCLUDE_RE.search(case_name):
+                continue
+            p, df = split_case_caption(case_name)
+            if not p and not df:
+                continue
+            combined = f"{case_name} | {nos or ''} | {cause or ''}"
+            claims = classify_commercial_claims(combined, default_commercial=True)
+            url = f"https://www.courtlistener.com/docket/{did}/{slug}/" if slug else f"https://www.courtlistener.com/docket/{did}/"
+            out.append(
+                {
+                    "docket_uid": f"cl_recap::{did}",
+                    "source_stream": "courtlistener_recap",
+                    "court_id": cid,
+                    "court_name": cname,
+                    "jurisdiction_tier": "delaware_chancery" if cid == "delch" else "federal_district",
+                    "docket_number": dnum,
+                    "date_filed": dfiled,
+                    "case_name": case_name,
+                    "plaintiff_raw": p or _clean_party_raw(case_name),
+                    "defendant_raw": df,
+                    "nature_of_suit": nos,
+                    "claim_categories": ",".join(claims),
+                    "entry_type": cause or nos or "RECAP Docket",
+                    "source_url": url,
+                    "docket_excerpt": f"{case_name} ({dnum}, {cname}) — NOS: {nos or 'N/A'}; Cause: {cause or 'Commercial Civil'}"[:600],
+                }
+            )
     con.close()
     for p in (courts_csv, dockets_csv):
         if os.path.exists(p):
             os.unlink(p)
-
-    out: list[dict[str, Any]] = []
-    for did, cid, cname, _jur, dnum, dfiled, case_name, nos, cause, slug in raw_rows:
-        if not case_name or _NON_COMMERCIAL_EXCLUDE_RE.search(case_name):
-            continue
-        p, df = split_case_caption(case_name)
-        if not p and not df:
-            continue
-        combined = f"{case_name} | {nos or ''} | {cause or ''}"
-        claims = classify_commercial_claims(combined, default_commercial=True)
-        url = f"https://www.courtlistener.com/docket/{did}/{slug}/" if slug else f"https://www.courtlistener.com/docket/{did}/"
-        out.append(
-            {
-                "docket_uid": f"cl_recap::{did}",
-                "source_stream": "courtlistener_recap",
-                "court_id": cid,
-                "court_name": cname,
-                "jurisdiction_tier": "delaware_chancery" if cid == "delch" else "federal_district",
-                "docket_number": dnum,
-                "date_filed": dfiled,
-                "case_name": case_name,
-                "plaintiff_raw": p or _clean_party_raw(case_name),
-                "defendant_raw": df,
-                "nature_of_suit": nos,
-                "claim_categories": ",".join(claims),
-                "entry_type": cause or nos or "RECAP Docket",
-                "source_url": url,
-                "docket_excerpt": f"{case_name} ({dnum}, {cname}) — NOS: {nos or 'N/A'}; Cause: {cause or 'Commercial Civil'}"[:600],
-            }
-        )
     print(f"[commercial_dockets] CourtListener RECAP bulk commercial rows: {len(out):,}", flush=True)
     return out
 
@@ -623,7 +637,7 @@ def run_commercial_dockets_ingest(
     cpu=8,
     memory=32768,
     ephemeral_disk=524288,
-    timeout=3600,
+    timeout=5400,
     retries=0,
 )
 def ingest_commercial_dockets(
