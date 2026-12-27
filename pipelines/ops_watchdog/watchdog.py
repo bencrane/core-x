@@ -179,6 +179,10 @@ IN_SCOPE_RUNS_TABLES = [
     "govcon_credit_disputes_runs",
     # National SLED procurement & State DOT letting plane
     "sled_batch_runs",
+    # SEC corporate disclosures, commercial civil dockets & derived signal events
+    "edgar_disclosures_runs",
+    "commercial_dockets_runs",
+    "corporate_disclosure_signals_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
