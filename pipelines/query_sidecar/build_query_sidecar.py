@@ -897,6 +897,22 @@ MANIFEST: list[dict] = [
      "sort": ["state", "broad_sector", "solicitation_uid", "doc_uid", "line_uid"]},
     {"ds": "sled_agency_portals", "tier": "D",
      "sort": ["state", "adapter_family", "source_uid"]},
+    # ── empirical niche-economics & competition tier (2026-12-27, sidecar-gaps
+    # Mode 2 — SIDECAR_GAP_REPORT_2026-12-27-niche-competition-and-economics):
+    # zero-opinion empirical offer-count distributions (number_of_offers_received
+    # on open standalone $150K-$5M and >=$25K awards), 3-way access partition
+    # (open_standalone vs closed_vehicle_order/MAFO vs sole_source_noncomp),
+    # FAR Part 12 %, negotiated RFP vs sealed IFB %, SCA/DBA statutory wage-floor
+    # shares, CR4/HHI concentration, FY24-26 new-entrant win rates, official BEA
+    # 2024 gross_operating_surplus + KLEMS + SUSB/ECEC 6-digit loaded labor shares,
+    # and SLED empirical bid-tab bidder distributions + 1st-vs-2nd bid spreads.
+    # All 3 SELECT * row-preserving copies (~26.1k rows total) -> EXACT parity.
+    {"ds": "govcon_federal_combo_economics", "tier": "D",
+     "sort": ["naics_code", "psc_code"]},
+    {"ds": "govcon_federal_naics_economics", "tier": "D",
+     "sort": ["naics_code"]},
+    {"ds": "govcon_sled_niche_economics", "tier": "D",
+     "sort": ["slice_type", "broad_sector", "dimension_value"]},
 ]
 
 # agency vocab: deduped (code, name) off usaspending_award_canonical — mirrors
