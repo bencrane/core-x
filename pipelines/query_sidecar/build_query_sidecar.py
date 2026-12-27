@@ -134,6 +134,45 @@ _SUBAWARD_COLS = [
     "subawardee_business_types",
 ]
 
+_SLED_SOLICITATIONS_COLS = [
+    # All 48 structured columns of sled_solicitations (excludes raw_json).
+    "solicitation_uid", "dedup_cluster_key", "source_uid", "adapter_family",
+    "solicitation_number", "project_or_contract_id", "source_url",
+    "buyer_name", "normalized_buyer_name", "buyer_department",
+    "jurisdiction_level", "authority_type", "state", "county", "county_fips",
+    "city", "zip_code", "dot_district", "route_or_location", "status",
+    "notice_type", "posted_date", "response_deadline", "letting_date",
+    "pre_bid_at", "pre_bid_mandatory", "naics_code", "nigp_codes",
+    "unspsc_codes", "native_category_raw", "prequalification_classes",
+    "broad_sector", "title", "description_excerpt", "estimate_min",
+    "estimate_max", "estimate_display", "dbe_goal_pct",
+    "set_aside_or_goal_label", "working_days_or_duration", "contact_name",
+    "contact_email", "contact_phone", "has_pay_items", "has_planholders",
+    "attachment_urls_json", "first_seen_at", "ingested_at",
+]
+
+_SLED_BIDDERS_COLS = [
+    # All 21 structured columns of sled_bidders_and_awards (excludes raw_json).
+    "record_uid", "solicitation_uid", "source_uid", "state", "record_kind",
+    "company_name", "normalized_company_name", "native_vendor_id",
+    "dbe_or_cert_flag", "company_city", "company_state", "company_phone",
+    "contact_name", "contact_email", "bid_amount", "engineer_estimate",
+    "pct_over_under_estimate", "bid_rank", "is_apparent_low_or_winner",
+    "event_date", "ingested_at",
+]
+
+_SLED_ACTIVE_CONTRACTS_COLS = [
+    # All 23 structured columns of sled_active_and_expiring_contracts (excludes raw_json).
+    "contract_uid", "source_uid", "adapter_family", "contract_number",
+    "source_url", "buyer_name", "normalized_buyer_name",
+    "jurisdiction_level", "state", "broad_sector", "commodity_code",
+    "commodity_description", "title", "incumbent_vendor_name",
+    "normalized_incumbent_name", "award_or_ceiling_amount",
+    "spend_to_date_amount", "effective_date", "expiration_date",
+    "days_until_expiration", "recompete_window_bucket",
+    "renewal_options_text", "ingested_at",
+]
+
 MANIFEST: list[dict] = [
     # ── Tier A — market-grain core ────────────────────────────────────────────
     {"ds": "gtm_entity_behavior_rollup", "tier": "A", "sort": ["uei"]},
@@ -821,6 +860,35 @@ MANIFEST: list[dict] = [
      "dest": "hc_practice_roster",
      "sort": ["group_enrlmt_id", "member_npi"],
      "hc_practice_roster": True},
+    # ── SLED & State DOT procurement, incumbency & opportunity tier (2026-12-27,
+    # operator-directed): full 8-mart connected subgraph (~694k rows total, <0.12 GiB)
+    # covering open/historical solicitations across all 9 commodity sectors, DOT
+    # pay-item schedules, ranked bid tabs & planholders, downloadable RFP/pricing
+    # packet links, active & 0-180d expiring term contracts, cross-spine vendor &
+    # prospect profiles (bridged to federal SAM via sam_uei = uei and commercial
+    # marts via company_domain = domain_norm), and open-opportunity imputed
+    # valuations, bidder-density projections & capture-priority tiers. All 8 are
+    # row-preserving generic copies (raw_json omitted on the 3 raw-carrying tables)
+    # -> EXACT row-count parity gate against pinned Lance versions.
+    {"ds": "sled_opportunity_intelligence", "tier": "D",
+     "sort": ["state", "broad_sector", "capture_priority_tier", "solicitation_uid"]},
+    {"ds": "sled_vendor_profiles", "tier": "D",
+     "sort": ["primary_state", "primary_sector", "vendor_origin", "vendor_uid"]},
+    {"ds": "sled_active_and_expiring_contracts", "tier": "D",
+     "sort": ["recompete_window_bucket", "state", "broad_sector", "expiration_date"],
+     "cols": _SLED_ACTIVE_CONTRACTS_COLS},
+    {"ds": "sled_solicitations", "tier": "D",
+     "sort": ["status", "state", "broad_sector", "solicitation_uid"],
+     "cols": _SLED_SOLICITATIONS_COLS},
+    {"ds": "sled_bidders_and_awards", "tier": "D",
+     "sort": ["state", "record_kind", "normalized_company_name", "solicitation_uid"],
+     "cols": _SLED_BIDDERS_COLS},
+    {"ds": "state_dot_pay_items", "tier": "D",
+     "sort": ["state", "solicitation_uid", "item_code"]},
+    {"ds": "sled_solicitation_documents", "tier": "D",
+     "sort": ["state", "broad_sector", "doc_role", "solicitation_uid"]},
+    {"ds": "sled_agency_portals", "tier": "D",
+     "sort": ["state", "adapter_family", "source_uid"]},
 ]
 
 # agency vocab: deduped (code, name) off usaspending_award_canonical — mirrors
