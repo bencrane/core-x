@@ -614,10 +614,13 @@ MANIFEST: list[dict] = [
     {"ds": "fdic_institutions", "tier": "D", "sort": ["name"],
      "cols": ["name", "cert", "active", "city", "stalp", "stname", "zip",
               "webaddr", "asset", "charter"]},
-    {"ds": "ncua_credit_unions", "tier": "D", "sort": ["credit_union_name"],
-     "cols": ["credit_union_name", "charter_number", "city_mailing_address",
-              "state_mailing_address", "zip_code_mailing_address",
-              "credit_union_type", "members", "total_assets"]},
+    {"ds": "ncua_credit_unions", "tier": "D", "sort": ["cu_name"],
+     "cols": ["cu_name", "charter_number", "cu_number", "rssd", "city", "state",
+              "zip_code", "cu_type", "peer_group", "year_opened", "snapshot_date"],
+     "extra_select": (
+         "cu_name AS credit_union_name, city AS city_mailing_address, "
+         "state AS state_mailing_address, zip_code AS zip_code_mailing_address, "
+         "cu_type AS credit_union_type")},
     {"ds": "equipment_finance_candidates", "tier": "D", "sort": ["company_name"],
      "cols": ["record_id", "company_name", "company_domain", "domain_norm",
               "linkedin_url", "linkedin_url_norm", "verdict", "source",
@@ -861,13 +864,14 @@ MANIFEST: list[dict] = [
      "sort": ["group_enrlmt_id", "member_npi"],
      "hc_practice_roster": True},
     # ── SLED & State DOT procurement, incumbency & opportunity tier (2026-12-27,
-    # operator-directed): full 8-mart connected subgraph (~694k rows total, <0.12 GiB)
+    # operator-directed): full 10-mart connected subgraph (~701k rows total, <0.13 GiB)
     # covering open/historical solicitations across all 9 commodity sectors, DOT
     # pay-item schedules, ranked bid tabs & planholders, downloadable RFP/pricing
-    # packet links, active & 0-180d expiring term contracts, cross-spine vendor &
+    # packet links, extracted RFP compliance checklists & Excel/DOCX/PDF pricing
+    # worksheet lines, active & 0-180d expiring term contracts, cross-spine vendor &
     # prospect profiles (bridged to federal SAM via sam_uei = uei and commercial
     # marts via company_domain = domain_norm), and open-opportunity imputed
-    # valuations, bidder-density projections & capture-priority tiers. All 8 are
+    # valuations, bidder-density projections & capture-priority tiers. All 10 are
     # row-preserving generic copies (raw_json omitted on the 3 raw-carrying tables)
     # -> EXACT row-count parity gate against pinned Lance versions.
     {"ds": "sled_opportunity_intelligence", "tier": "D",
@@ -887,6 +891,10 @@ MANIFEST: list[dict] = [
      "sort": ["state", "solicitation_uid", "item_code"]},
     {"ds": "sled_solicitation_documents", "tier": "D",
      "sort": ["state", "broad_sector", "doc_role", "solicitation_uid"]},
+    {"ds": "sled_bid_packet_extractions", "tier": "D",
+     "sort": ["state", "broad_sector", "capture_priority_tier", "solicitation_uid", "doc_uid"]},
+    {"ds": "sled_bid_pricing_lines", "tier": "D",
+     "sort": ["state", "broad_sector", "solicitation_uid", "doc_uid", "line_uid"]},
     {"ds": "sled_agency_portals", "tier": "D",
      "sort": ["state", "adapter_family", "source_uid"]},
 ]
