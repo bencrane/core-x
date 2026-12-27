@@ -15,6 +15,8 @@ DOCS_DATASET = "sled_solicitation_documents"
 CONTRACTS_DATASET = "sled_active_and_expiring_contracts"
 VENDOR_PROFILES_DATASET = "sled_vendor_profiles"
 OPPORTUNITY_INTEL_DATASET = "sled_opportunity_intelligence"
+PACKET_EXTRACTIONS_DATASET = "sled_bid_packet_extractions"
+PRICING_LINES_DATASET = "sled_bid_pricing_lines"
 
 PORTALS_URI = ACTIVE_BASE + PORTALS_DATASET + "/"
 SOLICITATIONS_URI = ACTIVE_BASE + SOLICITATIONS_DATASET + "/"
@@ -24,6 +26,8 @@ DOCS_URI = ACTIVE_BASE + DOCS_DATASET + "/"
 CONTRACTS_URI = ACTIVE_BASE + CONTRACTS_DATASET + "/"
 VENDOR_PROFILES_URI = ACTIVE_BASE + VENDOR_PROFILES_DATASET + "/"
 OPPORTUNITY_INTEL_URI = ACTIVE_BASE + OPPORTUNITY_INTEL_DATASET + "/"
+PACKET_EXTRACTIONS_URI = ACTIVE_BASE + PACKET_EXTRACTIONS_DATASET + "/"
+PRICING_LINES_URI = ACTIVE_BASE + PRICING_LINES_DATASET + "/"
 
 LEDGER_BATCH_TABLE = "sled_batch_runs"
 FEED_NAME = "sled_procurement"
@@ -128,6 +132,43 @@ OPPORTUNITY_INTEL_BITMAP_COLS = (
     "capture_priority_tier",
     "has_downloadable_rfp_or_specs",
     "has_pricing_sheet",
+)
+
+PACKET_EXTRACTIONS_BTREE_COLS = (
+    "extraction_uid",
+    "doc_uid",
+    "solicitation_uid",
+)
+PACKET_EXTRACTIONS_BITMAP_COLS = (
+    "source_uid",
+    "adapter_family",
+    "state",
+    "broad_sector",
+    "capture_priority_tier",
+    "doc_role",
+    "detected_format",
+    "bid_bond_required",
+    "performance_bond_required",
+    "insurance_required",
+    "prevailing_wage_or_davis_bacon",
+    "submission_method",
+    "evaluation_type",
+    "pricing_structure_type",
+)
+
+PRICING_LINES_BTREE_COLS = (
+    "line_uid",
+    "doc_uid",
+    "solicitation_uid",
+    "item_or_clin_code",
+)
+PRICING_LINES_BITMAP_COLS = (
+    "source_uid",
+    "state",
+    "broad_sector",
+    "capture_priority_tier",
+    "unit_of_measure",
+    "is_bidder_fill_blank",
 )
 
 
@@ -313,6 +354,95 @@ def typed_active_contracts_sql(source_table: str) -> str:
       AND TRIM(CAST(incumbent_vendor_name AS VARCHAR)) <> ''
     QUALIFY row_number() OVER (
         PARTITION BY CAST(contract_uid AS VARCHAR)
+        ORDER BY COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) DESC
+    ) = 1
+    """
+
+
+def typed_bid_packet_extractions_sql(source_table: str) -> str:
+    """Deterministic DuckDB SQL projection casting extracted RFP/IFB compliance checklists."""
+    return f"""
+    SELECT
+        CAST(extraction_uid AS VARCHAR)                 AS extraction_uid,
+        CAST(doc_uid AS VARCHAR)                        AS doc_uid,
+        CAST(solicitation_uid AS VARCHAR)               AS solicitation_uid,
+        CAST(source_uid AS VARCHAR)                     AS source_uid,
+        CAST(adapter_family AS VARCHAR)                 AS adapter_family,
+        NULLIF(UPPER(TRIM(CAST(state AS VARCHAR))), '') AS state,
+        COALESCE(NULLIF(TRIM(CAST(broad_sector AS VARCHAR)), ''), 'other') AS broad_sector,
+        COALESCE(NULLIF(TRIM(CAST(capture_priority_tier AS VARCHAR)), ''), 'unclassified') AS capture_priority_tier,
+        COALESCE(NULLIF(TRIM(CAST(doc_role AS VARCHAR)), ''), 'rfp_or_bid_packet') AS doc_role,
+        COALESCE(NULLIF(LOWER(TRIM(CAST(detected_format AS VARCHAR))), ''), 'unknown') AS detected_format,
+        NULLIF(SUBSTR(TRIM(CAST(doc_title AS VARCHAR)), 1, 500), '') AS doc_title,
+        CAST(doc_url AS VARCHAR)                        AS doc_url,
+        NULLIF(SUBSTR(TRIM(CAST(inner_files_csv AS VARCHAR)), 1, 1200), '') AS inner_files_csv,
+        COALESCE(TRY_CAST(byte_size AS INTEGER), 0)     AS byte_size,
+        COALESCE(TRY_CAST(page_or_sheet_count AS INTEGER), 0) AS page_or_sheet_count,
+        COALESCE(TRY_CAST(extracted_char_count AS INTEGER), 0) AS extracted_char_count,
+        COALESCE(TRY_CAST(bid_bond_required AS BOOLEAN), false) AS bid_bond_required,
+        NULLIF(SUBSTR(TRIM(CAST(bid_bond_pct_or_amount AS VARCHAR)), 1, 80), '') AS bid_bond_pct_or_amount,
+        COALESCE(TRY_CAST(performance_bond_required AS BOOLEAN), false) AS performance_bond_required,
+        COALESCE(TRY_CAST(payment_bond_required AS BOOLEAN), false) AS payment_bond_required,
+        COALESCE(TRY_CAST(insurance_required AS BOOLEAN), false) AS insurance_required,
+        TRY_CAST(general_liability_min_usd AS DOUBLE)   AS general_liability_min_usd,
+        TRY_CAST(auto_liability_min_usd AS DOUBLE)      AS auto_liability_min_usd,
+        TRY_CAST(professional_eo_or_cyber_min_usd AS DOUBLE) AS professional_eo_or_cyber_min_usd,
+        COALESCE(TRY_CAST(workers_comp_required AS BOOLEAN), false) AS workers_comp_required,
+        COALESCE(TRY_CAST(prevailing_wage_or_davis_bacon AS BOOLEAN), false) AS prevailing_wage_or_davis_bacon,
+        COALESCE(TRY_CAST(background_check_or_security_clearance AS BOOLEAN), false) AS background_check_or_security_clearance,
+        NULLIF(SUBSTR(TRIM(CAST(mandatory_certifications_csv AS VARCHAR)), 1, 600), '') AS mandatory_certifications_csv,
+        TRY_CAST(dbe_mwbe_goal_pct AS DOUBLE)           AS dbe_mwbe_goal_pct,
+        NULLIF(SUBSTR(TRIM(CAST(qa_deadline_text AS VARCHAR)), 1, 300), '') AS qa_deadline_text,
+        COALESCE(NULLIF(TRIM(CAST(submission_method AS VARCHAR)), ''), 'unspecified') AS submission_method,
+        NULLIF(SUBSTR(TRIM(CAST(submission_portal_or_email AS VARCHAR)), 1, 240), '') AS submission_portal_or_email,
+        COALESCE(NULLIF(TRIM(CAST(evaluation_type AS VARCHAR)), ''), 'unspecified') AS evaluation_type,
+        NULLIF(SUBSTR(TRIM(CAST(evaluation_criteria_summary AS VARCHAR)), 1, 800), '') AS evaluation_criteria_summary,
+        NULLIF(SUBSTR(TRIM(CAST(contract_term_text AS VARCHAR)), 1, 240), '') AS contract_term_text,
+        COALESCE(NULLIF(TRIM(CAST(pricing_structure_type AS VARCHAR)), ''), 'unspecified') AS pricing_structure_type,
+        COALESCE(TRY_CAST(extracted_pricing_lines_count AS INTEGER), 0) AS extracted_pricing_lines_count,
+        NULLIF(SUBSTR(TRIM(CAST(scope_of_work_excerpt AS VARCHAR)), 1, 2500), '') AS scope_of_work_excerpt,
+        NULLIF(SUBSTR(TRIM(CAST(compliance_summary_excerpt AS VARCHAR)), 1, 1500), '') AS compliance_summary_excerpt,
+        COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) AS ingested_at
+    FROM {source_table}
+    WHERE extraction_uid IS NOT NULL
+      AND TRIM(CAST(extraction_uid AS VARCHAR)) <> ''
+    QUALIFY row_number() OVER (
+        PARTITION BY CAST(extraction_uid AS VARCHAR)
+        ORDER BY COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) DESC
+    ) = 1
+    """
+
+
+def typed_bid_pricing_lines_sql(source_table: str) -> str:
+    """Deterministic DuckDB SQL projection casting extracted Excel/DOCX/PDF pricing worksheet rows."""
+    return f"""
+    SELECT
+        CAST(line_uid AS VARCHAR)                       AS line_uid,
+        CAST(doc_uid AS VARCHAR)                        AS doc_uid,
+        CAST(solicitation_uid AS VARCHAR)               AS solicitation_uid,
+        CAST(source_uid AS VARCHAR)                     AS source_uid,
+        NULLIF(UPPER(TRIM(CAST(state AS VARCHAR))), '') AS state,
+        COALESCE(NULLIF(TRIM(CAST(broad_sector AS VARCHAR)), ''), 'other') AS broad_sector,
+        COALESCE(NULLIF(TRIM(CAST(capture_priority_tier AS VARCHAR)), ''), 'unclassified') AS capture_priority_tier,
+        NULLIF(SUBSTR(TRIM(CAST(source_file_name AS VARCHAR)), 1, 300), '') AS source_file_name,
+        NULLIF(SUBSTR(TRIM(CAST(sheet_or_section_name AS VARCHAR)), 1, 200), '') AS sheet_or_section_name,
+        NULLIF(SUBSTR(TRIM(CAST(line_number AS VARCHAR)), 1, 60), '') AS line_number,
+        NULLIF(SUBSTR(TRIM(CAST(item_or_clin_code AS VARCHAR)), 1, 120), '') AS item_or_clin_code,
+        NULLIF(SUBSTR(TRIM(CAST(line_description AS VARCHAR)), 1, 1000), '') AS line_description,
+        TRY_CAST(quantity AS DOUBLE)                    AS quantity,
+        NULLIF(UPPER(SUBSTR(TRIM(CAST(unit_of_measure AS VARCHAR)), 1, 40)), '') AS unit_of_measure,
+        TRY_CAST(benchmark_or_ceiling_unit_price AS DOUBLE) AS benchmark_or_ceiling_unit_price,
+        TRY_CAST(extended_or_budget_amount AS DOUBLE)   AS extended_or_budget_amount,
+        NULLIF(SUBSTR(TRIM(CAST(option_or_period_label AS VARCHAR)), 1, 120), '') AS option_or_period_label,
+        COALESCE(TRY_CAST(is_bidder_fill_blank AS BOOLEAN), false) AS is_bidder_fill_blank,
+        COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) AS ingested_at
+    FROM {source_table}
+    WHERE line_uid IS NOT NULL
+      AND TRIM(CAST(line_uid AS VARCHAR)) <> ''
+      AND line_description IS NOT NULL
+      AND TRIM(CAST(line_description AS VARCHAR)) <> ''
+    QUALIFY row_number() OVER (
+        PARTITION BY CAST(line_uid AS VARCHAR)
         ORDER BY COALESCE(TRY_CAST(ingested_at AS TIMESTAMPTZ), current_timestamp) DESC
     ) = 1
     """

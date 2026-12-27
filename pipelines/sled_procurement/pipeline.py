@@ -4,15 +4,17 @@ Modal app: `sled-procurement-pipelines`
 Invoked via `universal-dispatcher` (`core/modal_dispatcher.py`) from Trigger.dev v4 durable waitpoints,
 or manually via `modal.Function.from_name("sled-procurement-pipelines", "ingest_sled_procurement_all").spawn()`.
 
-Publishes eight brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
-  1. `sled_agency_portals`               (mirrored from `ops.sled_sources` with live health & 7d rolling baselines)
-  2. `sled_solicitations`                (all-commodity open & recent closed/awarded SLED + State DOT solicitations)
-  3. `state_dot_pay_items`               (multi-state itemized construction pay-item quantities & units)
-  4. `sled_bidders_and_awards`           (pre-bid planholders, awardees & ranked contractor bid tabulations)
-  5. `sled_solicitation_documents`       (harvested RFP/IFB packets, Excel pricing sheets, addenda & Q&A)
-  6. `sled_active_and_expiring_contracts` (all-industry active term contracts & 0-180d recompete expiration radar)
-  7. `sled_vendor_profiles`              (cross-spine SLED & SAM/SoS/SBA/FMCSA/OSHA vendor & prospect graph)
-  8. `sled_opportunity_intelligence`     (open opportunity imputed valuation, bidder density & winnability mart)
+Publishes ten brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
+  1.  `sled_agency_portals`               (mirrored from `ops.sled_sources` with live health & 7d rolling baselines)
+  2.  `sled_solicitations`                (all-commodity open & recent closed/awarded SLED + State DOT solicitations)
+  3.  `state_dot_pay_items`               (multi-state itemized construction pay-item quantities & units)
+  4.  `sled_bidders_and_awards`           (pre-bid planholders, awardees & ranked contractor bid tabulations)
+  5.  `sled_solicitation_documents`       (harvested RFP/IFB packets, Excel pricing sheets, addenda & Q&A)
+  6.  `sled_active_and_expiring_contracts` (all-industry active term contracts & 0-180d recompete expiration radar)
+  7.  `sled_vendor_profiles`              (cross-spine SLED & SAM/SoS/SBA/FMCSA/OSHA vendor & prospect graph)
+  8.  `sled_opportunity_intelligence`     (open opportunity imputed valuation, bidder density & winnability mart)
+  9.  `sled_bid_packet_extractions`       (RFP/IFB PDF/DOCX/ZIP compliance checklists: bonding, insurance, certs, rubrics)
+  10. `sled_bid_pricing_lines`            (structured Excel/CSV/DOCX/PDF pricing worksheet & bid-schedule line items)
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ from pipelines.sled_procurement.ledger import (
 )
 from pipelines.sled_procurement.opportunity_intelligence import materialize_sled_opportunity_intelligence
 from pipelines.sled_procurement.phase4_erp_and_states import ingest_jaggaer_sources
+from pipelines.sled_procurement.proposal_prep_extraction import materialize_sled_proposal_extractions
 from pipelines.sled_procurement.saas_and_open_data import (
     ingest_bonfire_sources,
     ingest_socrata_sources,
@@ -74,12 +77,16 @@ from pipelines.sled_procurement.schemas import (
     LEDGER_BATCH_TABLE,
     OPPORTUNITY_INTEL_DATASET,
     OPPORTUNITY_INTEL_URI,
+    PACKET_EXTRACTIONS_DATASET,
+    PACKET_EXTRACTIONS_URI,
     PAY_ITEMS_BITMAP_COLS,
     PAY_ITEMS_BTREE_COLS,
     PAY_ITEMS_DATASET,
     PAY_ITEMS_URI,
     PORTALS_DATASET,
     PORTALS_URI,
+    PRICING_LINES_DATASET,
+    PRICING_LINES_URI,
     SOLICITATIONS_BITMAP_COLS,
     SOLICITATIONS_BTREE_COLS,
     SOLICITATIONS_DATASET,
@@ -551,10 +558,17 @@ def execute_phase1_ingest(
         # 9. Phase 8 All-Vertical Opportunity Intelligence, Imputed Valuation & Winnability Mart
         opp_rows, opp_idxs, opp_metrics = materialize_sled_opportunity_intelligence(stage_root=stage)
 
+        # 10. Bid-Desk Proposal Prep Structured Extraction (`sled_bid_packet_extractions` & `sled_bid_pricing_lines`)
+        ext_rows, ext_idxs, pl_rows, pl_idxs, prep_metrics = materialize_sled_proposal_extractions(
+            stage_root=stage,
+            force_refresh=False,
+        )
+
         wm_full = (
             f"{wm} portals={portal_rows} sols={total_sol_rows} "
             f"pay_items={pay_rows} bidders={bidder_rows} docs={doc_rows} "
-            f"contracts={contract_rows} vendors={vendor_rows} opps={opp_rows} receipts={receipt_summary}"
+            f"contracts={contract_rows} vendors={vendor_rows} opps={opp_rows} "
+            f"packet_extractions={ext_rows} pricing_lines={pl_rows} receipts={receipt_summary}"
         )
         ledger_finish(
             LEDGER_BATCH_TABLE,
@@ -576,6 +590,8 @@ def execute_phase1_ingest(
             (CONTRACTS_DATASET, CONTRACTS_URI, contract_rows, contract_idxs),
             (VENDOR_PROFILES_DATASET, VENDOR_PROFILES_URI, vendor_rows, vendor_idxs),
             (OPPORTUNITY_INTEL_DATASET, OPPORTUNITY_INTEL_URI, opp_rows, opp_idxs),
+            (PACKET_EXTRACTIONS_DATASET, PACKET_EXTRACTIONS_URI, ext_rows, ext_idxs),
+            (PRICING_LINES_DATASET, PRICING_LINES_URI, pl_rows, pl_idxs),
         ):
             sub_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, ds_name, ds_uri)
             ledger_finish(
@@ -604,9 +620,12 @@ def execute_phase1_ingest(
                 CONTRACTS_DATASET: contract_rows,
                 VENDOR_PROFILES_DATASET: vendor_rows,
                 OPPORTUNITY_INTEL_DATASET: opp_rows,
+                PACKET_EXTRACTIONS_DATASET: ext_rows,
+                PRICING_LINES_DATASET: pl_rows,
             },
             "vendor_graph_metrics": vendor_metrics,
             "opportunity_intel_metrics": opp_metrics,
+            "proposal_prep_metrics": prep_metrics,
             "receipt_summary": receipt_summary,
         }
     except Exception as exc:
@@ -779,6 +798,100 @@ def build_sled_opportunity_intelligence(
         post_trigger_callback(
             trigger_callback_url,
             {"status": status, "feed": OPPORTUNITY_INTEL_DATASET, "rows": rows, "error": err_msg},
+        )
+
+
+@app.function(
+    secrets=MODAL_SECRETS,
+    cpu=4,
+    memory=16384,
+    max_containers=1,
+    timeout=3600,
+    retries=0,
+)
+def build_sled_proposal_extractions(
+    trigger_callback_url: str | None = None,
+    force_refresh: bool = False,
+    max_binary_docs: int = 2500,
+    max_html_packets: int = 650,
+) -> dict[str, Any]:
+    """Standalone/on-demand Bid-Desk Proposal Prep structured RFP/DOCX/ZIP & pricing-sheet extractor."""
+    ensure_sled_ledgers()
+    ext_run_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, PACKET_EXTRACTIONS_DATASET, PACKET_EXTRACTIONS_URI)
+    wm = utc_watermark()
+    status = "error"
+    err_msg: str | None = None
+    ext_rows = 0
+    pl_rows = 0
+    try:
+        ext_rows, ext_idxs, pl_rows, pl_idxs, metrics = materialize_sled_proposal_extractions(
+            force_refresh=force_refresh,
+            max_binary_docs=max_binary_docs,
+            max_html_packets=max_html_packets,
+        )
+        wm_msg = f"{wm} packet_extractions={ext_rows} pricing_lines={pl_rows} metrics={metrics}"
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            ext_run_id,
+            feed=FEED_NAME,
+            dataset=PACKET_EXTRACTIONS_DATASET,
+            dataset_uri=PACKET_EXTRACTIONS_URI,
+            status="success",
+            rows_written=ext_rows,
+            indices_built=ext_idxs,
+            watermark=wm_msg,
+        )
+        pl_run_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, PRICING_LINES_DATASET, PRICING_LINES_URI)
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            pl_run_id,
+            feed=FEED_NAME,
+            dataset=PRICING_LINES_DATASET,
+            dataset_uri=PRICING_LINES_URI,
+            status="success",
+            rows_written=pl_rows,
+            indices_built=pl_idxs,
+            watermark=wm_msg,
+        )
+        status = "success"
+        return {
+            "status": "success",
+            "feed": FEED_NAME,
+            "datasets": {
+                PACKET_EXTRACTIONS_DATASET: ext_rows,
+                PRICING_LINES_DATASET: pl_rows,
+            },
+            "indices": {
+                PACKET_EXTRACTIONS_DATASET: ext_idxs,
+                PRICING_LINES_DATASET: pl_idxs,
+            },
+            "metrics": metrics,
+        }
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            ext_run_id,
+            feed=FEED_NAME,
+            dataset=PACKET_EXTRACTIONS_DATASET,
+            dataset_uri=PACKET_EXTRACTIONS_URI,
+            status="error",
+            rows_written=0,
+            indices_built=[],
+            watermark=wm,
+            error=err_msg,
+        )
+        raise
+    finally:
+        post_trigger_callback(
+            trigger_callback_url,
+            {
+                "status": status,
+                "feed": PACKET_EXTRACTIONS_DATASET,
+                "rows": ext_rows,
+                "pricing_lines": pl_rows,
+                "error": err_msg,
+            },
         )
 
 
