@@ -19,3 +19,11 @@
 ## Ranking (`recurrence x cost`)
 
 1. **Gap 1** — High recurrence x high raw-scan cost without pre-materialized `govcon_federal_combo_economics` / `govcon_federal_naics_economics` / `govcon_sled_niche_economics` marts.
+
+---
+
+## Disposition (2026-12-27 Mode 2 Build Cycle)
+
+| Entry | Gate Verdict | Adjacency Sweep & Action |
+|---|---|---|
+| **Gap 1** | **Promote** | Promoted all three connected empirical economics tables (`govcon_federal_combo_economics` `24,596` rows sorted `naics_code, psc_code`; `govcon_federal_naics_economics` `1,087` rows sorted `naics_code`; `govcon_sled_niche_economics` `448` rows sorted `slice_type, broad_sector, dimension_value`) as row-preserving `SELECT *` Tier-`D` marts (`147 -> 150` serving tables, exact row-count parity gate). |
