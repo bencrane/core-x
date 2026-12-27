@@ -1,3 +1,7 @@
+> [!CAUTION]
+> **PARKED LEGACY VESTIGE — OFF-LIMITS TO AGENTS UNLESS EXPLICITLY INSTRUCTED.**
+> This service (legacy business-ops, Documenso agreements, Stripe billing, Cal.com/Close CRM webhooks, and vendored `_hqx` code) is intentionally parked and disconnected from Railway auto-deploys. Agents working on `core-x` data pipelines or analytics MUST ignore this directory unless the operator explicitly requests `edge_api` work.
+
 # edge_api
 
 Public Anthropic **Managed-Agents edge** service for core-x — the strangler-fig
