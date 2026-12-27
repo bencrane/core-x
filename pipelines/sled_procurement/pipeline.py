@@ -642,7 +642,7 @@ def execute_phase1_ingest(
     cpu=4,
     memory=16384,
     max_containers=1,
-    timeout=5400,
+    timeout=7200,
     retries=0,
 )
 def ingest_sled_procurement_all(

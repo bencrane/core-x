@@ -7,7 +7,8 @@ import { schedules, wait, logger } from "@trigger.dev/sdk";
  *   1. Mint a pre-signed waitpoint callback token,
  *   2. POST the proxy-authed Universal Dispatcher with `trigger_run_id` and `trigger_callback_url`,
  *   3. Suspend on `wait.forToken()` until the Modal worker writes `ops.sled_batch_runs` +
- *      `ops.sled_source_runs` + 4 R2 Lance v2.1 datasets and posts terminal status back.
+ *      `ops.sled_source_runs` + all canonical SLED & DOT R2 Lance v2.1 datasets and posts
+ *      terminal status back.
  */
 
 interface IngestCallback {
@@ -31,7 +32,7 @@ export const sledProcurementDaily = schedules.task({
   maxDuration: 3900,
   run: async (_payload, { ctx }) => {
     const token = await wait.createToken({
-      timeout: "1h",
+      timeout: "2h",
       tags: ["sled-procurement-daily", "modal-dispatch"],
     });
 
