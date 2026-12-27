@@ -1,3 +1,7 @@
+> [!CAUTION]
+> **PARKED LEGACY VESTIGE — OFF-LIMITS TO AGENTS UNLESS EXPLICITLY INSTRUCTED.**
+> This service (legacy product UI drawer/map gateway) is intentionally parked and disconnected from Railway auto-deploys. Active analytical and agent queries run against the Render `query-sidecar` (`apps/query_sidecar_api/`, `scripts/sidecar_query.py`). Agents MUST ignore this directory unless the operator explicitly requests `catalyst_api` work.
+
 # catalyst_api
 
 Gen-3 read API — a **core-x shared gateway** over the committed R2 system-of-record

@@ -1,89 +1,51 @@
-# core-x — agent substrate
+# core-x — agent operating contract
 
-The Gen-3 data/compute plane: extraction pipelines, the Lance system-of-record on R2, and the
-read gateways that products consume. `ARCHITECTURE.md` is the long-form doctrine; this file is
-the operating contract for agents.
+The Gen-3 brand-neutral data and compute lakehouse: extraction/scraping pipelines on Modal,
+DuckDB SQL transformations, the Lance system-of-record on Cloudflare R2 (`s3://data-sink/active/`),
+and the warm read-only DuckDB `query-sidecar`.
 
-## Gen-3 architecture (the invariant chain)
+## Context Docs vs. Procedural Skills (Read Intentionally)
 
-Modal extraction → ephemeral Parquet/CSV → DuckDB compute → **LanceDB SoR on R2**.
+Do not load everything upfront. Separate **context** (what exists) from **skills** (how to execute):
 
-- **Raw is transport-only.** Payloads arrive via Modal orchestrators or manual in-session
-  scripts; raw Parquet/CSV is streamed through the worker and never becomes a system of record.
-  (`dex-raw-landing-zone` is retired Gen-2 — a few migration pipelines still read it; new
-  ingests never write it.)
-- **DuckDB performs 100% of transform** (projections, DISTINCTs, casts); Python is I/O only;
-  Arrow is the only interchange.
-- **Lance is the absolute SoR** at `s3://data-sink/active/` (`*_lance` datasets). No catalog
-  layer: `lance.write_dataset` → R2 directly; datasets are addressed by R2 URI.
-- **Every load-bearing resolution key gets a hard `BTREE` scalar index.**
+- **Platform Context (Nouns — read to understand the system and inventory):**
+  1. `docs/ops/DATA_PLATFORM_OVERVIEW.md` — concise human- and agent-readable map of the entire data lake, domains, scrapers, live inspection commands, and pipeline archetypes.
+  2. `ARCHITECTURE.md` — the 4-layer architecture (Trigger.dev v4 waitpoints -> Universal Modal Dispatcher -> Modal DuckDB workers -> R2 Lance v2.0/v2.1 + `ops.*_runs` ledgers).
+  3. `docs/ops/DATA_SOURCE_GOVERNANCE.md` + `scripts/data_source_status.py` — live freshness, crons, and ledgers across all registered primary data sources.
+  4. `docs/reference/QUERY_SIDECAR_AGENT_GUIDE.md` — catalog, grains, sort keys, and SQL traps for the warm DuckDB `query-sidecar`.
+- **Procedural Skills (Verbs — load on-demand from `.agents/skills/` only when executing that task):**
+  - `build-data-pipeline` — end-to-end runbook to build, index, register, schedule, and deploy a scraper or ingestion pipeline.
+  - `sidecar-query` — query the warm read-only DuckDB `query-sidecar` (`scripts/sidecar_query.py`) in milliseconds.
+  - `sidecar-gaps` / `sidecar-build` / `sidecar-priority` — gate, promote, and parity-verify R2 Lance marts into the warm `query-sidecar`.
 
-## Analytical reads go to the query-sidecar FIRST
+## Core Invariants
 
-GTM analytical questions (entities, awards, transactions-by-recipient, expiring, teaming,
-lookalikes, people/POCs) are served warm by the query-sidecar — milliseconds-to-seconds over
-1.7B+ rows across 113 sorted tables (live truth: `/healthz` + `_sidecar_manifest`). Do NOT
-scan Lance spines for questions it answers.
-The map is `docs/reference/QUERY_SIDECAR_AGENT_GUIDE.md` — read it before composing SQL.
-Lance remains the write-side SoR and the home of non-GTM domains and live-freshness reads.
+1. **100% Brand-Neutral Data Plane:** `core-x` serves multiple downstream products. Never place downstream product or brand names in `core-x` table names, schemas, pipeline directories, scripts, or docs.
+2. **Gen-3 Ingest Chain:** Modal I/O (`/tmp`) -> DuckDB SQL (`100%` of casts, projections, dedup) -> Arrow -> `lance.write_dataset` directly to `s3://data-sink/active/<dataset>/` (`v2.0` raw Bronze; `v2.1` Silver/Gold) with `BTREE`/`BITMAP` scalar indices on join/filter keys. No Iceberg, no Polaris, no `modal.Cron`.
+3. **Analytical Reads Go to `query-sidecar` FIRST:** Check `python3 scripts/sidecar_query.py --healthz` and `--tables` (live truth: `/healthz` + `_sidecar_manifest`). Do NOT scan raw Lance spines for analytical questions the warm sidecar already answers.
 
-## apps/ — the read-only-gateway doctrine
+## OFF-LIMITS / Parked Legacy Vestiges (Do Not Touch)
 
-Gateways read the committed plane; pipelines materialize it. A gateway never writes a dataset.
+The following directories are **parked legacy application vestiges** from earlier business-ops/UI cycles. Their Railway auto-deploys and containers are intentionally turned off:
 
-| App | Role |
-|---|---|
-| `apps/catalyst_api` | The quiet Gen-3 read gateway (Railway, bearer-gated). 9 routers under `src/routers/` serve product reads: active-awards-query, entity-resolve, lender-book, list-lookalike, list-report, market-collections, market-query, market-spec, sub-dossier. Consumed cross-project by product BFFs. |
-| `apps/edge_api` | High-churn automation/write plane — proposals, Documenso e-signature, bookings/deals, MCP mounts, managed-agent runs. Vendors the extracted hq-x app under `src/_hqx/`. |
-| `apps/query_sidecar_api` | Warm read-only DuckDB HTTP-SQL over the sidecar artifact. Boots from `s3://data-sink/query-sidecar/LATEST.json`; every instance converges on LATEST via a background poll (`LATEST_POLL_S`, default 60s) — push refresh reaches only one instance, the poll reaches all. The Render service has `buildFilter: apps/query_sidecar_api/**`, so it redeploys only on its own changes. |
-| `apps/gtm_mcp` | MCP surface (Render, Streamable HTTP `/mcp` + SSE) — Lance index pushdown + read-only DuckDB SQL for autonomous GTM agents. |
+- **`apps/edge_api/`** — OFF-LIMITS (legacy CRM, Documenso proposals, Stripe payments, Cal.com/Close webhooks, and vendored `_hqx` app, plus its 7 legacy July CRM Trigger tasks: `booking_enrich.ts`, `cal_book.ts`, `deal_materialize.ts`, `archetype_version_push.ts`, `equipment_outreach_push.ts`, `gtm-run-*.ts`).
+- **`apps/catalyst_api/`** — OFF-LIMITS (legacy UI drawer/map read BFF; disconnected on Railway).
+- **`harness/`** — FROZEN global hook scripts wired across every repo on the operator machine.
 
-## Sidecar build doctrine
+**Rule:** Never read, run tests in, refactor, redeploy, or wire new data pipelines into `apps/edge_api/`, `apps/catalyst_api/`, or `harness/` unless the operator explicitly names them in the prompt.
 
-`pipelines/query_sidecar/build_query_sidecar.py` (read its docstring before touching it):
+Active read-only services in `apps/` are strictly:
+- **`apps/query_sidecar_api/`** — Warm read-only DuckDB HTTP-SQL service on Render (`LATEST.json` blue-green pointer).
+- **`apps/gtm_mcp/`** — Read-only MCP gateway on Render (Lance `BTREE` pushdown + DuckDB SQL).
 
-- **Blue-green LATEST pointer** — new versioned `.duckdb` file published first, pointer swap
-  second, old files retained. Parity gate: every mart's DuckDB count must equal
-  `ds.count_rows()` at the pinned Lance version; any mismatch fails before publish.
-- **Join conditions are pure equality keys** — EXPLAIN-gate every new join in the fixture
-  (assert no nested-loop join); fold probe-side gates into CASE-derived keys.
-- **Fixture-test through the DISPATCH path**, never by calling SQL constants directly;
-  `_preflight()` asserts every manifest flag has a dispatch branch.
-- **Sidecar-gaps promotion cycle** — non-sidecar fallbacks are logged to `docs/sidecar_gaps/`
-  and promoted via the `sidecar-gaps` skill (gate → adjacency sweep → parity-gated rebuild).
-  Structural growth needs demand evidence; column adds ride any rebuild for free.
-- Launch by SPAWNING on the deployed app (`modal deploy` first, then
-  `modal.Function.from_name("query-sidecar","build").spawn(...)` — record the fc-id).
-  NEVER `modal run …::run`, with or without `--detach`: the SYNC input dies ~90 s after
-  client loss (8 ledger failures). Median ~32 min, observed 22–42, growing ~1.5 min/day.
-  Full runbook: the `/sidecar-build` skill. Ledger: `ops.query_sidecar_runs`.
+## Sidecar Build Rules
 
-## harness/ — global Claude Code hooks
+Read `pipelines/query_sidecar/build_query_sidecar.py` docstring and `.agents/skills/sidecar-build/SKILL.md` before touching the sidecar:
+- Blue-green `LATEST.json` pointer with strict row-count parity (`ds.count_rows()` == DuckDB rows).
+- Pure equality join keys verified via `python3 -m pytest pipelines/query_sidecar/test_fixture_explain.py -q`.
+- Launch ONLY via `modal deploy` followed by untethered `modal.Function.from_name("query-sidecar", "build").spawn(..., launch_mode="spawn-deployed")`. Never run `modal run ...::run` (client-tethered; dies on disconnect). Ledger: `ops.query_sidecar_runs`.
 
-`harness/` hosts the global hook scripts wired from `~/.claude/settings.json` (they run in
-EVERY repo, not just core-x). Main gate classes:
+## Git Workflow
 
-- **Destructive-bash block** (`hook-pretooluse-bash.sh`) — dangerous commands stopped pre-exec.
-- **Cross-worktree git gate** (`hook-pretooluse-git-cross-worktree.sh`) — git ops scoped to the
-  session's registered worktree.
-- **Frozen-file validators** (`hook-pretooluse-frozen-validator.sh`, validator-freeze-gate,
-  the `l4x` data-plane invariants) — protected files and R2/RW invariants enforced on edit.
-- **Session/event logging** — session-start/stop/end hooks log to `~/Desktop/hq/sessions`.
-
-Hook edits have blast radius across every session on this machine — treat as frozen unless
-the task is explicitly about the harness.
-
-## Testing
-
-- `catalyst_api` carries the deep suite (23 test files under `apps/catalyst_api/tests/`).
-- Run per-service: `python3 -m pytest apps/catalyst_api/tests -q` (same shape for
-  `edge_api`, `gtm_mcp`).
-
-## Git workflow
-
-- **Full lifecycle, self-driven:** branch → commit → push → PR → `gh pr merge N --squash
-  --delete-branch` after self-verification → pull the operator checkout `~/core-x` → verify
-  `git log -1 --oneline`. Merged ≠ done until the operator checkout reflects the change.
-- **Commit by explicit path** (`git add <paths>`, never `git add -A`) — parallel agent
-  workstreams share this repo; staging sweeps pick up other agents' files.
-- Open PRs against `main` directly; stacked PRs + squash merge drops later commits.
+- **Commit by explicit path only** (`git add <path1> <path2>`, NEVER `git add -A` or `git add .`) — parallel workstreams share this checkout.
+- **Full self-driven PR lifecycle:** branch -> explicit-path commit -> push -> PR against `main` -> verify checks -> `gh pr merge N --squash --delete-branch` -> `git checkout main && git pull` -> verify `git log -1 --oneline`.

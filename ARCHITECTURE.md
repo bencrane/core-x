@@ -158,6 +158,12 @@ Polaris, no per-feed data-plane endpoints, no embedded cron — and read R2 with
 same credentials the workers use (`R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` /
 `R2_ENDPOINT`).
 
+> **Active vs. Parked Services in `apps/`:** Active read-only services are strictly
+> [`apps/query_sidecar_api/`](apps/query_sidecar_api/) (warm read-only DuckDB HTTP-SQL on Render)
+> and [`apps/gtm_mcp/`](apps/gtm_mcp/) (Render MCP gateway). `apps/edge_api/` and
+> `apps/catalyst_api/` are **parked legacy vestiges** disconnected from Railway auto-deploys
+> and off-limits to data-platform tasks unless explicitly requested by the operator.
+
 Reference: [`apps/gtm_mcp/`](apps/gtm_mcp/) — the unified **GTM MCP gateway**
 (Render Web Service, Ohio). One `FastMCP` server (`mcp.server.fastmcp`) over the
 SSE transport, exposing two access shapes over the same R2 sink: **Lance `BTREE`
