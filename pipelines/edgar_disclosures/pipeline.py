@@ -385,7 +385,7 @@ def run_edgar_disclosures_ingest(
     rid_8k = ledger_start(LEDGER_TABLE, FEED, "edgar_8k_item_events", ITEM_8K_URI)
     rid_lp = ledger_start(LEDGER_TABLE, FEED, "edgar_periodic_legal_proceedings", LEGAL_PROC_URI)
 
-    limiter = _SecRateLimiter(rps=5.0)
+    limiter = _SecRateLimiter(rps=6.5)
     so = r2_storage_options()
 
     try:
@@ -399,18 +399,23 @@ def run_edgar_disclosures_ingest(
             gov_cands = _efts_collect_candidates(client, limiter, GOV_8K_EFTS_QUERIES, start_str, end_str, max_per_query)
             reg_cands = _efts_collect_candidates(client, limiter, REG_EFTS_QUERIES, start_str, end_str, max_per_query)
 
-            # Prioritize multi-query hits and newest filings within cap
-            def _cap_cands(cdict: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+            def _not_megacap(c: dict[str, Any]) -> bool:
+                fe = float_map.get(c["cik10"])
+                return not (fe is not None and fe[0] > 15_000_000_000)
+
+            # Prioritize multi-query hits and newest filings within cap (excluding >$15B mega-caps on SMID queues)
+            def _cap_cands(cdict: dict[str, dict[str, Any]], *, smid_only: bool = False) -> list[dict[str, Any]]:
+                vals = [c for c in cdict.values() if (not smid_only or _not_megacap(c))]
                 ranked = sorted(
-                    cdict.values(),
+                    vals,
                     key=lambda x: (len(x["matched_queries"]), x["filing_date"], x["accession_number"]),
                     reverse=True,
                 )
                 return ranked[:max_candidates_per_category]
 
-            ma_list = _cap_cands(ma_cands)
-            gov_list = _cap_cands(gov_cands)
-            reg_list = _cap_cands(reg_cands)
+            ma_list = _cap_cands(ma_cands, smid_only=True)
+            gov_list = _cap_cands(gov_cands, smid_only=False)
+            reg_list = _cap_cands(reg_cands, smid_only=True)
             print(
                 f"[edgar_disclosures] candidate accessions -> ma={len(ma_list)} (of {len(ma_cands)}), "
                 f"8k_gov={len(gov_list)} (of {len(gov_cands)}), reg_10q_10k={len(reg_list)} (of {len(reg_cands)})",
@@ -429,7 +434,7 @@ def run_edgar_disclosures_ingest(
                     with cache_lock:
                         sub_cache[cik10] = parsed
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 list(ex.map(_load_sub, unique_ciks))
             print(f"[edgar_disclosures] loaded submissions metadata for {len(sub_cache):,}/{len(unique_ciks):,} CIKs", flush=True)
 
@@ -558,7 +563,7 @@ def run_edgar_disclosures_ingest(
                     )
                 return out
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 for batch in ex.map(_proc_ma, ma_list):
                     ma_rows.extend(batch)
             print(f"[edgar_disclosures] extracted {len(ma_rows):,} verified Post-M&A friction disclosures", flush=True)
@@ -633,7 +638,7 @@ def run_edgar_disclosures_ingest(
                     "exact_trigger_excerpt": parsed["exact_trigger_excerpt"],
                 }
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 for row in ex.map(_proc_gov, gov_list):
                     if row is not None:
                         gov_rows.append(row)
@@ -707,7 +712,7 @@ def run_edgar_disclosures_ingest(
                     "exact_trigger_excerpt": diff["exact_trigger_excerpt"],
                 }
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
                 for row in ex.map(_proc_reg, reg_list):
                     if row is not None:
                         reg_rows.append(row)
@@ -957,9 +962,10 @@ def run_edgar_disclosures_ingest(
 
 @app.function(
     secrets=MODAL_SECRETS,
-    cpu=4,
-    memory=16384,
-    timeout=3600,
+    cpu=8,
+    memory=32768,
+    ephemeral_disk=524288,
+    timeout=5400,
     retries=0,
 )
 def ingest_edgar_disclosures(

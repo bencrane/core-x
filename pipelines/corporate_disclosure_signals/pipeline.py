@@ -88,7 +88,7 @@ def build_corporate_disclosure_signals(
 
     try:
         con = duckdb.connect(":memory:")
-        con.execute("PRAGMA threads=4;")
+        con.execute("PRAGMA threads=8;")
         con.execute(f"PRAGMA temp_directory='{stage}';")
 
         # Register upstream Lance datasets with strict column projection (Rule 3)
@@ -433,7 +433,7 @@ def build_corporate_disclosure_signals(
                         END AS INTEGER
                     ) AS severity_score,
                     filing_date AS event_date,
-                    'edgar_' || lower(replace(form_type, '/A', '')) AS source_type,
+                    'edgar_' || lower(replace(replace(form_type, '/A', ''), '-', '')) AS source_type,
                     form_type AS source_form_or_court,
                     accession_number AS accession_or_docket_id,
                     filing_url AS source_url,
@@ -454,6 +454,7 @@ def build_corporate_disclosure_signals(
                     )::VARCHAR AS evidence_json
                 FROM t_ma_friction
                 WHERE is_small_or_mid_cap = TRUE
+                  AND NOT regexp_matches(upper(entity_name), '\\bETF\\b')
             ),
             cat2_exec_governance AS (
                 SELECT
@@ -551,7 +552,7 @@ def build_corporate_disclosure_signals(
                         END AS INTEGER
                     ) AS severity_score,
                     filing_date AS event_date,
-                    'edgar_' || lower(replace(form_type, '/A', '')) AS source_type,
+                    'edgar_' || lower(replace(replace(form_type, '/A', ''), '-', '')) AS source_type,
                     form_type AS source_form_or_court,
                     accession_number AS accession_or_docket_id,
                     filing_url AS source_url,
@@ -574,6 +575,7 @@ def build_corporate_disclosure_signals(
                 FROM t_legal_proc
                 WHERE is_first_time_regulatory_disclosure = TRUE
                   AND is_small_or_mid_cap = TRUE
+                  AND NOT regexp_matches(upper(entity_name), '\\bETF\\b')
             ),
             cat4_docket_crossref AS (
                 SELECT
@@ -695,9 +697,10 @@ def build_corporate_disclosure_signals(
 
 @app.function(
     secrets=MODAL_SECRETS,
-    cpu=4,
-    memory=16384,
-    timeout=1800,
+    cpu=8,
+    memory=32768,
+    ephemeral_disk=524288,
+    timeout=3600,
     retries=0,
 )
 def materialize_corporate_disclosure_signals(

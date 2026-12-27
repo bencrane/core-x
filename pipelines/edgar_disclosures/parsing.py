@@ -541,7 +541,7 @@ def scan_regulatory_mentions(legal_paragraphs: list[str]) -> list[dict[str, Any]
         if _RISK_FACTOR_HYPOTHETICAL_RE.search(para):
             continue
         # Exclude ETF/trust disclosures describing third-party prime broker or custodian enforcement
-        if re.search(r"\b(?:Prime\s+Broker|Custodian)\s+(?:and\s+[A-Z][A-Za-z0-9 .,()]+\s+)?received\s+a\b", para, re.I):
+        if re.search(r"\b(?:Prime\s+Broker|Custodian)\b.{0,160}\breceived\s+a\b", para, re.I):
             continue
         if not re.search(r"\b(?:Company|Registrant|we|us|our|subsidiar(?:y|ies)|division)\b", para, re.I):
             continue
