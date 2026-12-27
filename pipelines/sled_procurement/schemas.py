@@ -14,6 +14,7 @@ BIDDERS_DATASET = "sled_bidders_and_awards"
 DOCS_DATASET = "sled_solicitation_documents"
 CONTRACTS_DATASET = "sled_active_and_expiring_contracts"
 VENDOR_PROFILES_DATASET = "sled_vendor_profiles"
+OPPORTUNITY_INTEL_DATASET = "sled_opportunity_intelligence"
 
 PORTALS_URI = ACTIVE_BASE + PORTALS_DATASET + "/"
 SOLICITATIONS_URI = ACTIVE_BASE + SOLICITATIONS_DATASET + "/"
@@ -22,6 +23,7 @@ BIDDERS_URI = ACTIVE_BASE + BIDDERS_DATASET + "/"
 DOCS_URI = ACTIVE_BASE + DOCS_DATASET + "/"
 CONTRACTS_URI = ACTIVE_BASE + CONTRACTS_DATASET + "/"
 VENDOR_PROFILES_URI = ACTIVE_BASE + VENDOR_PROFILES_DATASET + "/"
+OPPORTUNITY_INTEL_URI = ACTIVE_BASE + OPPORTUNITY_INTEL_DATASET + "/"
 
 LEDGER_BATCH_TABLE = "sled_batch_runs"
 FEED_NAME = "sled_procurement"
@@ -99,6 +101,33 @@ VENDOR_PROFILES_BITMAP_COLS = (
     "in_sba_dsbs_flag",
     "in_fmcsa_flag",
     "has_osha_history_flag",
+)
+
+OPPORTUNITY_INTEL_BTREE_COLS = (
+    "solicitation_uid",
+    "dedup_cluster_key",
+    "solicitation_number",
+    "normalized_buyer_name",
+    "normalized_matched_incumbent_name",
+    "posted_date",
+    "response_deadline",
+)
+OPPORTUNITY_INTEL_BITMAP_COLS = (
+    "source_uid",
+    "adapter_family",
+    "jurisdiction_level",
+    "authority_type",
+    "state",
+    "broad_sector",
+    "commodity_prefix",
+    "valuation_source",
+    "value_tier",
+    "contract_duration_type",
+    "is_remote_deliverable",
+    "expected_bidder_density_bucket",
+    "capture_priority_tier",
+    "has_downloadable_rfp_or_specs",
+    "has_pricing_sheet",
 )
 
 
