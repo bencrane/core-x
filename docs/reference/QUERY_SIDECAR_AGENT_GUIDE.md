@@ -45,7 +45,8 @@ curl -s -X POST https://query-sidecar-api.onrender.com/api/v1/sql \
 | Enrichment identity coverage: PDL match, LinkedIn URLs, icypeas profiles (see §3 Identity/enrichment) | **Sidecar** |
 | Secured-debt posture: UCC liens, lenders, collateral, win-then-borrow timing (CA/CO; see §3 Debt/UCC) | **Sidecar** |
 | Labor wage floor/market + union exposure: SCA/DBA WD rates per county, OEWS state wage envelope, SCA↔SOC bridge, CBA expiry by uei (see §3 Labor) | **Sidecar** |
-| Non-GTM domains (EPA, CMS, MSHA, FDIC, SoS, UCC…) | Lance (not in artifact) |
+| SLED & State DOT procurement: open solicitations, imputed valuations, winnability & bidder density, 0–180d expiring state/local contracts, DOT pay-item schedules, bid tabs/planholders, RFP packet links, and SLED↔SAM vendor profiles (see §3 SLED & State DOT) | **Sidecar** |
+| Non-GTM domains (EPA, CMS raw, MSHA, SoS…) | Lance (not in artifact) |
 | Ingest verification / anything needing LIVE data | Lance — the sidecar is a snapshot (see §6) |
 
 ## 3. Table catalog (grain · rows · sorted by)
@@ -249,6 +250,20 @@ Demand denominator for the VA C&P exam lane (naics `621111` × psc `Q403`): rank
 |---|---|---|---|
 | `va_vetpop_county_total` | 1/(fips, snapshot_year) · 98k | fips, snapshot_year | Veteran population per county, **31 projection years FY2023→FY2053** (VetPop2023). `veterans_total`, `county_state`, `state`. Filter `snapshot_year=2023` for the current denominator; range it for the per-county veteran **trend**. FY2023 national = 18,266,748 |
 | `va_disability_comp_county` | 1/(fiscal_year, fips) · 16k | fips, fiscal_year | Disability-compensation **recipients** by county, FY2019/21/23/24/25 — the PACT-Act-driven exam-demand signal. `recipients` + SCD-severity bands `scd_0_20`…`scd_100` (higher rating → re-exam intensity) + `age_17_44`/`age_45_64`/`age_65_plus` + `male`/`female`. 8 "Unknown"/foreign rows carry null `fips` (kept so totals stay whole — filter `fips IS NOT NULL` for county joins). Parked Lance-only: `va_vetpop_county` (781k age×sex×year population detail) |
+
+### SLED & State DOT procurement, incumbency & opportunity tier (all 9 commodity verticals)
+The national state, local, special-authority, and State DOT procurement subgraph (2026-12-27 cycle). Covers all 9 commodity sectors (`it_telecom`, `professional_services`, `healthcare_medical`, `facilities_trades`, `environmental_waste`, `general_supplies`, `fleet_equipment`, `construction_civil`, `other`). In-tier join keys: `solicitation_uid` (connects opportunity intelligence, raw solicitations, documents, DOT pay items, and bidders/awards), `source_uid` (connects to `sled_agency_portals`), and `matched_expiring_contract_uid = contract_uid`. **Cross-spine bridges to the federal & commercial sidecar marts:** `sled_vendor_profiles.sam_uei = gtm_sam_entities.uei` (and `gtm_person_channels.uei`, `gtm_entity_award_book.uei`, `sam_ucc_debtor_overlap.uei`) and `sled_vendor_profiles.company_domain = firmographics_blitz.domain_norm` / `us_software_companies.domain`.
+
+| Table | Grain · rows | Sorted | Semantics |
+|---|---|---|---|
+| `sled_opportunity_intelligence` | 1/open solicitation · 36.3k | state, broad_sector, capture_priority_tier, solicitation_uid | **THE open SLED bid-desk & opportunity screen.** 100% valuation coverage via hierarchical empirical award calibration (`stated_or_imputed_value_usd`, `imputed_p25_value_usd`, `imputed_p75_value_usd`, `valuation_source`, `value_tier`, `estimated_total_contract_ltv_usd`), `contract_duration_type`, `is_remote_deliverable`, `expected_bidder_count` / `expected_bidder_density_bucket` (`low_1_2_bidders`…), ±180d incumbent recompete match (`matched_expiring_contract_uid`, `matched_expiring_incumbent_name`, `prior_incumbent_amount_usd`), `has_downloadable_rfp_or_specs`, `has_pricing_sheet`, `primary_packet_url`, `winnability_score` (0–100), `capture_priority_tier` (`tier_1_immediate_capture`…) |
+| `sled_vendor_profiles` | 1/vendor or SAM bridge prospect · 193.3k | primary_state, primary_sector, vendor_origin, vendor_uid | **Cross-spine SLED vendor & client-acquisition graph.** `61.8k` observed SLED bidders/awardees/incumbents (`in_sled_observed=TRUE`) + `131.5k` high-margin federal-only SAM prospects (`federal_sam_not_in_sled_bridge=TRUE`) matched to open in-state SLED demand (`matched_open_sled_solicitations_count`). GTM segment flags: `frequent_runner_up_flag` (2+ 2nd/3rd-place finishes), `single_portal_winner_flag`, `expiring_incumbent_flag`. Enriched with `sam_uei`, `sam_cage_code`, `sam_federal_lifetime_obligations_usd`, SoS standing, SBA DSBS certs + 7(a)/504 loans, FMCSA `fmcsa_power_units`, OSHA inspections/penalties, and `best_contact_name/title/email/phone/linkedin_url` |
+| `sled_active_and_expiring_contracts` | 1/term contract · 40.5k | recompete_window_bucket, state, broad_sector, expiration_date | Statewide cooperative/blanket & metro active term contracts (`raw_json` excluded). `incumbent_vendor_name` / `normalized_incumbent_name`, `buyer_name`, `award_or_ceiling_amount`, `spend_to_date_amount`, `effective_date`, `expiration_date`, `days_until_expiration`, `recompete_window_bucket` (`expiring_0_90d`, `expiring_91_180d`, `expiring_181_365d`, `multi_year_active`, `recently_expired`), `renewal_options_text` |
+| `sled_solicitations` | 1/solicitation · 220.9k | status, state, broad_sector, solicitation_uid | Full open + closed/awarded SLED & State DOT solicitation spine (`raw_json` excluded). Carries `description_excerpt`, `naics_code`/`nigp_codes`/`unspsc_codes`, `county_fips` (joins county authorities), `dot_district`/`route_or_location`, `dbe_goal_pct`, `prequalification_classes`, `contact_name/email/phone`, `has_pay_items`, `has_planholders` |
+| `sled_bidders_and_awards` | 1/(solicitation, vendor, kind) · 153.8k | state, record_kind, normalized_company_name, solicitation_uid | Pre-bid `planholder` lists, ranked `bid_tab_bidder` rows (`bid_rank`, `bid_amount`, `engineer_estimate`, `pct_over_under_estimate`, `is_apparent_low_or_winner`), and `awardee` records (`raw_json` excluded) |
+| `state_dot_pay_items` | 1/pay item line · 41.2k | state, solicitation_uid, item_code | Itemized State DOT civil/highway/bridge takeoff quantities (`item_code`, `item_description`, `quantity`, `unit_of_measure`, `engineer_unit_price`, `engineer_extended_amount`, `letting_date`) |
+| `sled_solicitation_documents` | 1/attachment · 5.3k | state, broad_sector, doc_role, solicitation_uid | Harvested solicitation attachment & packet URLs classified by `doc_role` (`rfp_or_bid_packet`, `pricing_or_cost_sheet`, `addendum_or_amendment`, `qa_clarification`, `bid_tab_or_award`, `portal_detail_packet`) and `file_format` (`pdf`, `xlsx`, `docx`, `zip`, `html_portal`) |
+| `sled_agency_portals` | 1/source portal · 2.65k | state, adapter_family, source_uid | National SLED & State DOT portal registry (`agency_name`, `adapter_family`, `jurisdiction_level`, `authority_type`, `state`, `county_fips`, `portal_url`, `last_status`, `last_open_count`, `rolling_7d_open_avg`) |
 
 ## 4. Query patterns (proven shapes)
 
@@ -892,6 +907,45 @@ GROUP BY 1 HAVING count(DISTINCT group_enrlmt_id) > 3
 ORDER BY billing_members DESC LIMIT 50;
 -- who bills through platform anchor X: WHERE group_enrlmt_id = 'O2003...' -> member_npi
 -- -> hydrate each member via hc_provider_screen (npi IN-list, all in-tier equality).
+```
+
+### SLED & State DOT procurement tier (2026-12-27 cycle)
+
+```sql
+-- Bid-desk capture screen: Tier-1 open SLED opportunities in high-margin service sectors
+-- with low expected bidder competition (1-2 bidders) and downloadable RFP packets
+SELECT state, broad_sector, buyer_name, title, stated_or_imputed_value_usd,
+       expected_bidder_count, matched_expiring_incumbent_name, winnability_score,
+       response_deadline, primary_packet_url
+FROM sled_opportunity_intelligence
+WHERE broad_sector IN ('it_telecom', 'professional_services', 'healthcare_medical', 'environmental_waste')
+  AND capture_priority_tier = 'tier_1_immediate_capture'
+ORDER BY winnability_score DESC, stated_or_imputed_value_usd DESC LIMIT 100;
+
+-- Expiring incumbent radar (0-180d) bridged to vendor contactability & federal SAM Award Book
+SELECT c.state, c.broad_sector, c.buyer_name, c.title, c.incumbent_vendor_name,
+       c.award_or_ceiling_amount, c.expiration_date,
+       v.best_contact_name, v.best_contact_email, v.best_contact_phone,
+       bk.committed_value AS federal_active_book_usd
+FROM sled_active_and_expiring_contracts c
+LEFT JOIN sled_vendor_profiles v
+  ON v.normalized_company_name = c.normalized_incumbent_name AND v.primary_state = c.state
+LEFT JOIN gtm_entity_award_book bk
+  ON bk.uei = v.sam_uei
+WHERE c.recompete_window_bucket IN ('expiring_0_90d', 'expiring_91_180d')
+ORDER BY c.award_or_ceiling_amount DESC NULLS LAST LIMIT 100;
+
+-- Managed bid-desk outbound prospects: federal SAM primes NOT yet bidding in SLED
+-- who have matching open in-state SLED solicitations and direct decision-maker channels
+SELECT v.company_display_name, v.primary_state, v.primary_sector, v.sam_uei,
+       v.sam_federal_lifetime_obligations_usd, v.matched_open_sled_solicitations_count,
+       v.sample_open_sled_solicitation_title, v.best_contact_name, v.best_contact_email
+FROM sled_vendor_profiles v
+WHERE v.federal_sam_not_in_sled_bridge
+  AND v.primary_sector IN ('it_telecom', 'professional_services', 'facilities_trades')
+  AND v.best_contact_email IS NOT NULL
+ORDER BY v.matched_open_sled_solicitations_count DESC, v.sam_federal_lifetime_obligations_usd DESC
+LIMIT 100;
 ```
 
 ## 5. Performance model
