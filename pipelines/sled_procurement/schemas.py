@@ -13,6 +13,7 @@ PAY_ITEMS_DATASET = "state_dot_pay_items"
 BIDDERS_DATASET = "sled_bidders_and_awards"
 DOCS_DATASET = "sled_solicitation_documents"
 CONTRACTS_DATASET = "sled_active_and_expiring_contracts"
+VENDOR_PROFILES_DATASET = "sled_vendor_profiles"
 
 PORTALS_URI = ACTIVE_BASE + PORTALS_DATASET + "/"
 SOLICITATIONS_URI = ACTIVE_BASE + SOLICITATIONS_DATASET + "/"
@@ -20,6 +21,7 @@ PAY_ITEMS_URI = ACTIVE_BASE + PAY_ITEMS_DATASET + "/"
 BIDDERS_URI = ACTIVE_BASE + BIDDERS_DATASET + "/"
 DOCS_URI = ACTIVE_BASE + DOCS_DATASET + "/"
 CONTRACTS_URI = ACTIVE_BASE + CONTRACTS_DATASET + "/"
+VENDOR_PROFILES_URI = ACTIVE_BASE + VENDOR_PROFILES_DATASET + "/"
 
 LEDGER_BATCH_TABLE = "sled_batch_runs"
 FEED_NAME = "sled_procurement"
@@ -72,6 +74,31 @@ CONTRACTS_BITMAP_COLS = (
     "state",
     "broad_sector",
     "recompete_window_bucket",
+)
+
+VENDOR_PROFILES_BTREE_COLS = (
+    "vendor_uid",
+    "normalized_company_name",
+    "legal_name_base",
+    "sam_uei",
+    "primary_state",
+    "sam_primary_naics",
+    "sled_nearest_contract_expiration_date",
+)
+VENDOR_PROFILES_BITMAP_COLS = (
+    "vendor_origin",
+    "primary_sector",
+    "sam_match_tier",
+    "in_sled_observed",
+    "frequent_runner_up_flag",
+    "single_portal_winner_flag",
+    "expiring_incumbent_flag",
+    "federal_sam_not_in_sled_bridge",
+    "in_sam_flag",
+    "in_sos_flag",
+    "in_sba_dsbs_flag",
+    "in_fmcsa_flag",
+    "has_osha_history_flag",
 )
 
 

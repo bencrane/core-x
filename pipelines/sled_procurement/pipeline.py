@@ -4,13 +4,14 @@ Modal app: `sled-procurement-pipelines`
 Invoked via `universal-dispatcher` (`core/modal_dispatcher.py`) from Trigger.dev v4 durable waitpoints,
 or manually via `modal.Function.from_name("sled-procurement-pipelines", "ingest_sled_procurement_all").spawn()`.
 
-Publishes six brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
+Publishes seven brand-neutral R2 Lance v2.1 datasets under `s3://data-sink/active/`:
   1. `sled_agency_portals`               (mirrored from `ops.sled_sources` with live health & 7d rolling baselines)
   2. `sled_solicitations`                (all-commodity open & recent closed/awarded SLED + State DOT solicitations)
   3. `state_dot_pay_items`               (multi-state itemized construction pay-item quantities & units)
   4. `sled_bidders_and_awards`           (pre-bid planholders, awardees & ranked contractor bid tabulations)
   5. `sled_solicitation_documents`       (harvested RFP/IFB packets, Excel pricing sheets, addenda & Q&A)
   6. `sled_active_and_expiring_contracts` (all-industry active term contracts & 0-180d recompete expiration radar)
+  7. `sled_vendor_profiles`              (cross-spine SLED & SAM/SoS/SBA/FMCSA/OSHA vendor & prospect graph)
 """
 
 from __future__ import annotations
@@ -79,6 +80,8 @@ from pipelines.sled_procurement.schemas import (
     SOLICITATIONS_BTREE_COLS,
     SOLICITATIONS_DATASET,
     SOLICITATIONS_URI,
+    VENDOR_PROFILES_DATASET,
+    VENDOR_PROFILES_URI,
     typed_active_contracts_sql,
     typed_bidders_sql,
     typed_pay_items_sql,
@@ -88,6 +91,7 @@ from pipelines.sled_procurement.schemas import (
 from pipelines.sled_procurement.special_authorities import ingest_special_authority_sources
 from pipelines.sled_procurement.state_dots import ingest_state_dot_sources
 from pipelines.sled_procurement.state_rollups import ingest_state_rollup_sources
+from pipelines.sled_procurement.vendor_profiles import materialize_sled_vendor_profiles
 
 # Modal 1.x image: install packages & Playwright Chromium BEFORE add_local_python_source so the
 # base image caches permanently and code updates deploy in ~1s.
@@ -111,6 +115,7 @@ image = (
         {
             "TMPDIR": "/tmp",
             "LANCE_MEM_POOL_SIZE": str(8 * 1024**3),
+            "LANCE_BYPASS_SPILLING": "true",
             "AWS_RESPONSE_CHECKSUM_VALIDATION": "when_required",
             "AWS_REQUEST_CHECKSUM_CALCULATION": "when_required",
         }
@@ -534,11 +539,15 @@ def execute_phase1_ingest(
             )
 
         portal_rows, portal_idxs = mirror_sources_to_r2_lance(stage_root=stage)
+        con.close()
+
+        # 8. Phase 7 Cross-Spine Vendor & Client-Acquisition Graph (`sled_vendor_profiles`)
+        vendor_rows, vendor_idxs, vendor_metrics = materialize_sled_vendor_profiles(stage_root=stage)
 
         wm_full = (
             f"{wm} portals={portal_rows} sols={total_sol_rows} "
             f"pay_items={pay_rows} bidders={bidder_rows} docs={doc_rows} "
-            f"contracts={contract_rows} receipts={receipt_summary}"
+            f"contracts={contract_rows} vendors={vendor_rows} receipts={receipt_summary}"
         )
         ledger_finish(
             LEDGER_BATCH_TABLE,
@@ -558,6 +567,7 @@ def execute_phase1_ingest(
             (BIDDERS_DATASET, BIDDERS_URI, bidder_rows, bidder_idxs),
             (DOCS_DATASET, DOCS_URI, doc_rows, doc_idxs),
             (CONTRACTS_DATASET, CONTRACTS_URI, contract_rows, contract_idxs),
+            (VENDOR_PROFILES_DATASET, VENDOR_PROFILES_URI, vendor_rows, vendor_idxs),
         ):
             sub_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, ds_name, ds_uri)
             ledger_finish(
@@ -584,7 +594,9 @@ def execute_phase1_ingest(
                 BIDDERS_DATASET: bidder_rows,
                 DOCS_DATASET: doc_rows,
                 CONTRACTS_DATASET: contract_rows,
+                VENDOR_PROFILES_DATASET: vendor_rows,
             },
+            "vendor_graph_metrics": vendor_metrics,
             "receipt_summary": receipt_summary,
         }
     except Exception as exc:
@@ -634,6 +646,68 @@ def ingest_sled_procurement_all(
         trigger_run_id=trigger_run_id,
         trigger_callback_url=trigger_callback_url,
     )
+
+
+@app.function(
+    secrets=MODAL_SECRETS,
+    cpu=4,
+    memory=16384,
+    max_containers=1,
+    timeout=2400,
+    retries=0,
+)
+def build_sled_vendor_profiles(
+    trigger_callback_url: str | None = None,
+) -> dict[str, Any]:
+    """Standalone/on-demand Phase 7 cross-spine vendor & prospect graph builder (`sled_vendor_profiles`)."""
+    ensure_sled_ledgers()
+    run_id = ledger_start(LEDGER_BATCH_TABLE, FEED_NAME, VENDOR_PROFILES_DATASET, VENDOR_PROFILES_URI)
+    wm = utc_watermark()
+    status = "error"
+    err_msg: str | None = None
+    rows = 0
+    try:
+        rows, idxs, metrics = materialize_sled_vendor_profiles()
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            run_id,
+            feed=FEED_NAME,
+            dataset=VENDOR_PROFILES_DATASET,
+            dataset_uri=VENDOR_PROFILES_URI,
+            status="success",
+            rows_written=rows,
+            indices_built=idxs,
+            watermark=f"{wm} vendors={rows} metrics={metrics}",
+        )
+        status = "success"
+        return {
+            "status": "success",
+            "feed": FEED_NAME,
+            "dataset": VENDOR_PROFILES_DATASET,
+            "rows": rows,
+            "indices": idxs,
+            "metrics": metrics,
+        }
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        ledger_finish(
+            LEDGER_BATCH_TABLE,
+            run_id,
+            feed=FEED_NAME,
+            dataset=VENDOR_PROFILES_DATASET,
+            dataset_uri=VENDOR_PROFILES_URI,
+            status="error",
+            rows_written=0,
+            indices_built=[],
+            watermark=wm,
+            error=err_msg,
+        )
+        raise
+    finally:
+        post_trigger_callback(
+            trigger_callback_url,
+            {"status": status, "feed": VENDOR_PROFILES_DATASET, "rows": rows, "error": err_msg},
+        )
 
 
 @app.function(

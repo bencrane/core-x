@@ -949,6 +949,7 @@ SOURCES: tuple[SourceDef, ...] = (
             "s3://data-sink/active/sled_bidders_and_awards/",
             "s3://data-sink/active/sled_solicitation_documents/",
             "s3://data-sink/active/sled_active_and_expiring_contracts/",
+            "s3://data-sink/active/sled_vendor_profiles/",
         ),
         "https://data.texas.gov/",
         "Two-level ops.sled_sources + ops.sled_source_runs ledger across State DOTs, State Roll-Ups, Socrata, Bonfire, PlanetBids & OpenGov.",
