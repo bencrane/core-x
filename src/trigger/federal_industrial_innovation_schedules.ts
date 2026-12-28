@@ -99,14 +99,17 @@ export const dodBudgetExhibitsMonthly = schedules.task({
   },
 });
 
-export const usptoPatentsQuarterly = schedules.task({
-  id: "uspto-patents-quarterly",
-  cron: { pattern: "0 8 10 1,4,7,10 *", timezone: "UTC" },
-  maxDuration: 5400,
+export const usptoPatentsOdpWeekly = schedules.task({
+  id: "uspto-patents-odp-weekly",
+  // Friday 09:00 UTC — captures Tuesday grants/maintenance, Thursday pre-grant applications, and daily assignments
+  cron: { pattern: "0 9 * * 5", timezone: "UTC" },
+  maxDuration: 14400,
   run: async () => {
-    await dispatchAndCollect("uspto-patents-quarterly", [
-      { app_name: "uspto-patents-pipelines", function_name: "ingest_all" },
-    ]);
+    await dispatchAndCollect(
+      "uspto-patents-odp-weekly",
+      [{ app_name: "uspto-patents-pipelines", function_name: "ingest_odp_weekly_sync" }],
+      "4h",
+    );
   },
 });
 
