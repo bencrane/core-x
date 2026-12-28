@@ -183,6 +183,12 @@ IN_SCOPE_RUNS_TABLES = [
     "edgar_disclosures_runs",
     "commercial_dockets_runs",
     "corporate_disclosure_signals_runs",
+    # Commercial & institutional Hard and Soft Facility Services data domains
+    "building_equipment_inspections_runs",
+    "facility_compliance_capex_runs",
+    "trade_contractor_registries_runs",
+    "soft_facility_operations_runs",
+    "facility_risk_insurance_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
