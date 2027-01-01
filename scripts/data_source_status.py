@@ -922,12 +922,13 @@ SOURCES: tuple[SourceDef, ...] = (
         (
             "s3://data-sink/active/sec_iapd_individual_representatives/",
             "s3://data-sink/active/ny_real_estate_licensees/",
+            "s3://data-sink/active/multi_state_real_estate_licensees/",
             "s3://data-sink/active/multi_state_insurance_producers/",
             "s3://data-sink/active/finra_ny_individuals_and_exams/",
             "s3://data-sink/active/individual_professional_license_overlaps/",
         ),
         "https://reports.adviserinfo.sec.gov/reports/CompilationReports/CompilationReports.manifest.json",
-        "On-demand snapshot (no recurring cron): nationwide SEC IAPD individual compilation + OBA flags, NY DOS active real estate licensees, FL/TX/IL DOI individual insurance producers by NPN & P&C/L&H LOA, FINRA NY/Tri-State directory + exam profiles (SIE/S7/S79/S66/S24), and cross-domain licensure overlap mart.",
+        "On-demand snapshot (no recurring cron): nationwide SEC IAPD individual compilation + OBA flags, 9-state active real estate licensees (CA/FL/TX/NY/IL/VA/CO/CT/DE), FL/TX/IL DOI individual insurance producers by NPN & P&C/L&H LOA, FINRA exam profiles (SIE/S7/S79/S66/S24), and cross-domain licensure overlap mart.",
     ),
     SourceDef(
         "soft_facility_operations",

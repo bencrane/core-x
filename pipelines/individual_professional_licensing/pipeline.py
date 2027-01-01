@@ -77,6 +77,7 @@ LEDGER_TABLE = "individual_professional_licensing_runs"
 
 DS_SEC_IAPD = "sec_iapd_individual_representatives"
 DS_NY_RE = "ny_real_estate_licensees"
+DS_MULTI_RE = "multi_state_real_estate_licensees"
 DS_INS_PROD = "multi_state_insurance_producers"
 DS_FINRA_NY = "finra_ny_individuals_and_exams"
 DS_OVERLAPS = "individual_professional_license_overlaps"
@@ -84,10 +85,17 @@ DS_OVERLAPS = "individual_professional_license_overlaps"
 ALL_DATASETS = (
     DS_SEC_IAPD,
     DS_NY_RE,
+    DS_MULTI_RE,
     DS_INS_PROD,
     DS_FINRA_NY,
     DS_OVERLAPS,
 )
+
+CA_DRE_CURRLIST_ZIP_URL = "https://secure.dre.ca.gov/datafile/CurrList.zip"
+FL_DBPR_RE_INDIV_URL = "https://www2.myfloridalicense.com/sto/file_download/extracts/REALESTATE2501LICENSE_1.csv"
+FL_DBPR_RE_CORP_URL = "https://www2.myfloridalicense.com/sto/file_download/extracts/RealEstateCorpLicense.csv"
+VA_DPOR_BASE_URL = "https://www.dpor.virginia.gov"
+VA_DPOR_LISTS_URL = "https://www.dpor.virginia.gov/RegulantLists"
 
 IAPD_MANIFEST_URL = (
     "https://reports.adviserinfo.sec.gov/reports/CompilationReports/CompilationReports.manifest.json"
@@ -808,6 +816,984 @@ def _build_ny_real_estate_temp_table(con, stage: str, ingested_at_utc: str) -> d
 
 
 # ---------------------------------------------------------------------------
+# Stage 2B: Multi-State Real Estate Licensees (CA, FL, TX, NY, IL, VA, CO, CT, DE)
+# ---------------------------------------------------------------------------
+
+
+def _build_multi_state_real_estate_temp_table(con, stage: str, ingested_at_utc: str) -> dict[str, Any]:
+    """Ingest and standardize official bulk Real Estate Licensee rosters across 9 states:
+    CA (DRE CurrList.zip), FL (DBPR 2501 + 2502), TX (TREC s7ft-44qi), NY (DOS yg7h-zjbf),
+    IL (IDFPR pzzh-kp68), VA (DPOR 0225/0226 active TSVs), CO (DORA 4zse-6bnw),
+    CT (DCP ngch-56tr + 6tja-6vdt), and DE (pjnv-eaih)."""
+    import httpx
+
+    state_counts: dict[str, int] = {}
+    branches: list[str] = []
+
+    def _register_branch(st_code: str, sql_query: str) -> None:
+        btbl = f"_mre_{st_code.lower()}"
+        con.execute(f"CREATE OR REPLACE TEMP TABLE {btbl} AS {sql_query}")
+        cnt = con.execute(f"SELECT count(*) FROM {btbl}").fetchone()[0]
+        state_counts[st_code] = cnt
+        print(f"[multi_state_re] {st_code}: {cnt:,} rows standardized", flush=True)
+        if cnt > 0:
+            branches.append(f"SELECT * FROM {btbl}")
+
+    # 1. New York (reuse already-built/hydrated tmp_ny_real_estate)
+    _register_branch(
+        "NY",
+        f"""
+        SELECT
+            'ny_re:' || license_number AS license_uid,
+            'NY' AS licensing_state,
+            license_number,
+            license_type,
+            CASE
+                WHEN license_type = 'INDIVIDUAL BROKER' THEN 'BROKER'
+                WHEN license_type = 'ASSOCIATE BROKER' THEN 'ASSOCIATE_BROKER'
+                WHEN license_type = 'REAL ESTATE SALESPERSON' THEN 'SALESPERSON'
+                ELSE 'BROKERAGE_ENTITY'
+            END AS license_role,
+            is_individual_license,
+            true AS is_active,
+            'ACTIVE' AS license_status,
+            license_holder_name AS full_name,
+            first_name,
+            middle_name,
+            middle_initial,
+            last_name,
+            suffix,
+            first_last_norm,
+            COALESCE(alt_compound_surname_first_last_norm, alt_compound_given_first_last_norm) AS alt_first_last_norm,
+            business_name AS brokerage_or_business_name,
+            NULL::VARCHAR AS email_address,
+            business_address AS address,
+            business_city AS city,
+            business_state AS state,
+            postal_code,
+            county,
+            is_nyc,
+            nyc_borough,
+            NULL::VARCHAR AS issue_date,
+            license_expiration_date AS expiration_date,
+            source_feed,
+            '{ingested_at_utc}' AS ingested_at_utc
+        FROM tmp_ny_real_estate
+        """,
+    )
+
+    # 2. California DRE (CurrList.zip -> CurrList.csv)
+    ca_zip = os.path.join(stage, "ca_dre_currlist.zip")
+    ca_utf8 = os.path.join(stage, "ca_dre_currlist_utf8.csv")
+    try:
+        nb_ca = download_to_file(CA_DRE_CURRLIST_ZIP_URL, ca_zip, timeout=(20, 600), retries=3)
+        print(f"[multi_state_re:CA] downloaded {(nb_ca or 0) / 1e6:.2f} MB from {CA_DRE_CURRLIST_ZIP_URL}", flush=True)
+        with zipfile.ZipFile(ca_zip, "r") as zf:
+            csv_members = [m for m in zf.namelist() if m.lower().endswith(".csv")]
+            if not csv_members:
+                raise RuntimeError(f"No CSV member inside CA DRE zip: {zf.namelist()}")
+            with zf.open(csv_members[0], "r") as raw_b, open(ca_utf8, "wb") as out_b:
+                while True:
+                    blk = raw_b.read(4 * 1024 * 1024)
+                    if not blk:
+                        break
+                    out_b.write(blk.decode("latin-1", errors="replace").encode("utf-8"))
+        os.unlink(ca_zip)
+        safe_ca = ca_utf8.replace("'", "''")
+        _register_branch(
+            "CA",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    '{safe_ca}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            prep AS (
+                SELECT
+                    trim(lic_number) AS license_number,
+                    {_clean_str_sql('lic_type')} AS license_type,
+                    upper(trim(COALESCE(lic_type, ''))) IN ('BROKER', 'SALESPERSON') AS is_ind,
+                    upper({_clean_str_sql('lic_status')}) AS status_u,
+                    {_clean_str_sql('lastname_primary')} AS ln_raw,
+                    {_clean_str_sql('firstname_secondary')} AS fn_sec_raw,
+                    list_filter(
+                        string_split(trim(regexp_replace(upper(COALESCE(firstname_secondary, '')), '[^A-Z ]+', ' ', 'g')), ' '),
+                        x -> length(trim(x)) > 0
+                    ) AS fn_toks,
+                    {_clean_str_sql('name_suffix')} AS suffix,
+                    {_clean_str_sql('related_lastname_primary')} AS rel_ln,
+                    {_clean_str_sql('related_firstname_secondary')} AS rel_fn,
+                    NULLIF(trim(concat_ws(' ', {_clean_str_sql('address_1')}, {_clean_str_sql('address_2')})), '') AS address,
+                    upper({_clean_str_sql('city')}) AS city,
+                    COALESCE(upper({_clean_str_sql('state')}), 'CA') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE(zip_code, ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    upper({_clean_str_sql('county_name')}) AS county,
+                    CASE
+                        WHEN length(regexp_replace(COALESCE(original_date_of_license, ''), '[^0-9]', '', 'g')) = 8
+                            THEN substr(original_date_of_license, 1, 4) || '-' || substr(original_date_of_license, 5, 2) || '-' || substr(original_date_of_license, 7, 2)
+                        ELSE NULL
+                    END AS issue_date,
+                    CASE
+                        WHEN length(regexp_replace(COALESCE(lic_expiration_date, ''), '[^0-9]', '', 'g')) = 8
+                            THEN substr(lic_expiration_date, 1, 4) || '-' || substr(lic_expiration_date, 5, 2) || '-' || substr(lic_expiration_date, 7, 2)
+                        ELSE NULL
+                    END AS expiration_date
+                FROM raw
+                WHERE trim(COALESCE(lic_number, '')) <> ''
+            )
+            SELECT
+                'ca_re:' || license_number AS license_uid,
+                'CA' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN upper(COALESCE(license_type, '')) = 'BROKER' THEN 'BROKER'
+                    WHEN upper(COALESCE(license_type, '')) = 'SALESPERSON' THEN 'SALESPERSON'
+                    ELSE 'BROKERAGE_ENTITY'
+                END AS license_role,
+                is_ind AS is_individual_license,
+                regexp_matches(COALESCE(status_u, ''), '^LICENSED') AS is_active,
+                COALESCE(status_u, 'UNKNOWN') AS license_status,
+                CASE
+                    WHEN is_ind THEN NULLIF(trim(concat_ws(' ', fn_sec_raw, ln_raw, suffix)), '')
+                    ELSE ln_raw
+                END AS full_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 1 THEN fn_toks[1] ELSE NULL END AS first_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 2 THEN array_to_string(list_slice(fn_toks, 2, len(fn_toks)), ' ') ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 2 THEN substr(fn_toks[2], 1, 1) ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind THEN upper(ln_raw) ELSE NULL END AS last_name,
+                upper(suffix) AS suffix,
+                CASE
+                    WHEN is_ind AND len(fn_toks) >= 1 AND {_alpha_token_sql('ln_raw')} IS NOT NULL
+                        THEN fn_toks[1] || ' ' || {_alpha_token_sql('ln_raw')}
+                    ELSE NULL
+                END AS first_last_norm,
+                CASE
+                    WHEN is_ind AND len(fn_toks) >= 2 AND {_alpha_token_sql('ln_raw')} IS NOT NULL
+                        THEN array_to_string(fn_toks, '') || ' ' || {_alpha_token_sql('ln_raw')}
+                    ELSE NULL
+                END AS alt_first_last_norm,
+                CASE
+                    WHEN is_ind THEN NULLIF(trim(concat_ws(' ', rel_fn, rel_ln)), '')
+                    ELSE ln_raw
+                END AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                address,
+                city,
+                state,
+                zip5 AS postal_code,
+                county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'dre.ca.gov:CurrList.zip' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:CA] failed: {exc}", flush=True)
+    finally:
+        for p in (ca_zip, ca_utf8):
+            if os.path.exists(p):
+                os.unlink(p)
+
+    # 3. Florida DBPR (REALESTATE2501LICENSE_1.csv + RealEstateCorpLicense.csv, 21 headerless cols)
+    fl_utf8_files: list[str] = []
+    try:
+        for idx, fl_url in enumerate((FL_DBPR_RE_INDIV_URL, FL_DBPR_RE_CORP_URL)):
+            raw_p = os.path.join(stage, f"fl_re_{idx}_raw.csv")
+            utf8_p = os.path.join(stage, f"fl_re_{idx}_utf8.csv")
+            nb_fl = download_to_file(fl_url, raw_p, timeout=(20, 600), retries=3)
+            print(f"[multi_state_re:FL] downloaded {(nb_fl or 0) / 1e6:.2f} MB from {fl_url}", flush=True)
+            with (
+                open(raw_p, "r", encoding="latin-1", errors="replace") as sfh,
+                open(utf8_p, "w", encoding="utf-8") as dfh,
+            ):
+                shutil.copyfileobj(sfh, dfh, length=4 * 1024 * 1024)
+            os.unlink(raw_p)
+            fl_utf8_files.append(utf8_p)
+
+        fl_paths_sql = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in fl_utf8_files) + "]"
+        fl_cols_sql = ", ".join(f"'c{i}': 'VARCHAR'" for i in range(21))
+        _register_branch(
+            "FL",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    {fl_paths_sql},
+                    header=false,
+                    all_varchar=true,
+                    auto_detect=false,
+                    sep=',',
+                    quote='\"',
+                    escape='\"',
+                    null_padding=true,
+                    strict_mode=false,
+                    ignore_errors=true,
+                    columns={{{fl_cols_sql}}}
+                )
+            ),
+            prep AS (
+                SELECT
+                    COALESCE(NULLIF(trim(c17), ''), NULLIF(trim(c11), '')) AS license_number,
+                    {_clean_str_sql('c3')} AS license_type,
+                    regexp_matches(upper(trim(COALESCE(c3, ''))), '^(BK|BL|SL)\\b') AS is_ind,
+                    upper(trim(COALESCE(c12, ''))) AS st1,
+                    upper(trim(COALESCE(c13, ''))) AS st2,
+                    {_clean_str_sql('c1')} AS raw_name,
+                    {_clean_str_sql("split_part(COALESCE(c1, ''), ',', 1)")} AS ln_part,
+                    list_filter(
+                        string_split(
+                            trim(regexp_replace(
+                                regexp_replace(upper(split_part(COALESCE(c1, ''), ',', 2)), '[^A-Z ]+', ' ', 'g'),
+                                '\\s+(JR|SR|II|III|IV)$',
+                                ''
+                            )),
+                            ' '
+                        ),
+                        x -> length(trim(x)) > 0
+                    ) AS fn_toks,
+                    regexp_extract(upper(split_part(COALESCE(c1, ''), ',', 2)), '\\s+(JR|SR|II|III|IV)$', 1) AS ext_suf,
+                    COALESCE({_clean_str_sql('c19')}, {_clean_str_sql('c2')}) AS brokerage_name,
+                    NULLIF(trim(concat_ws(' ', {_clean_str_sql('c4')}, {_clean_str_sql('c5')}, {_clean_str_sql('c6')})), '') AS address,
+                    upper({_clean_str_sql('c7')}) AS city,
+                    COALESCE(upper({_clean_str_sql('c8')}), 'FL') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE(c9, ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    upper({_clean_str_sql('c10')}) AS county,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(c14, '')), '%d-%b-%y'), '%Y-%m-%d'), NULLIF(trim(c14), '')) AS issue_date,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(c16, '')), '%d-%b-%y'), '%Y-%m-%d'), NULLIF(trim(c16), '')) AS expiration_date
+                FROM raw
+                WHERE COALESCE(NULLIF(trim(c17), ''), NULLIF(trim(c11), '')) IS NOT NULL
+            )
+            SELECT
+                'fl_re:' || license_number AS license_uid,
+                'FL' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), '^BK\\b') THEN 'BROKER'
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), '^BL\\b') THEN 'ASSOCIATE_BROKER'
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), '^SL\\b') THEN 'SALESPERSON'
+                    ELSE 'BROKERAGE_ENTITY'
+                END AS license_role,
+                is_ind AS is_individual_license,
+                (st1 = 'CURRENT' AND st2 = 'ACTIVE') AS is_active,
+                NULLIF(concat_ws('_', NULLIF(st1, ''), NULLIF(st2, '')), '') AS license_status,
+                CASE
+                    WHEN is_ind AND len(fn_toks) >= 1
+                        THEN NULLIF(trim(concat_ws(' ', array_to_string(fn_toks, ' '), upper(ln_part), NULLIF(ext_suf, ''))), '')
+                    ELSE raw_name
+                END AS full_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 1 THEN fn_toks[1] ELSE NULL END AS first_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 2 THEN array_to_string(list_slice(fn_toks, 2, len(fn_toks)), ' ') ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 2 THEN substr(fn_toks[2], 1, 1) ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind THEN upper(ln_part) ELSE NULL END AS last_name,
+                NULLIF(ext_suf, '') AS suffix,
+                CASE
+                    WHEN is_ind AND len(fn_toks) >= 1 AND {_alpha_token_sql('ln_part')} IS NOT NULL
+                        THEN fn_toks[1] || ' ' || {_alpha_token_sql('ln_part')}
+                    ELSE NULL
+                END AS first_last_norm,
+                CASE
+                    WHEN is_ind AND strpos(COALESCE(ln_part, ''), ' ') > 0 AND len(fn_toks) >= 1
+                        THEN fn_toks[1] || ' ' || {_alpha_token_sql("split_part(ln_part, ' ', 1)")}
+                    ELSE NULL
+                END AS alt_first_last_norm,
+                CASE WHEN is_ind THEN brokerage_name ELSE raw_name END AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                address,
+                city,
+                state,
+                zip5 AS postal_code,
+                county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'myfloridalicense.com:REALESTATE2501' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY is_active DESC, expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:FL] failed: {exc}", flush=True)
+    finally:
+        for p in fl_utf8_files:
+            if os.path.exists(p):
+                os.unlink(p)
+
+    # 4. Texas TREC (data.texas.gov s7ft-44qi)
+    tx_re_csv = os.path.join(stage, "tx_trec_re.csv")
+    try:
+        nrows_tx = _smart_socrata_csv("data.texas.gov", "s7ft-44qi", tx_re_csv, page_size=50_000, workers=6)
+        print(f"[multi_state_re:TX] downloaded {nrows_tx:,} rows from data.texas.gov/s7ft-44qi", flush=True)
+        safe_tx = tx_re_csv.replace("'", "''")
+        _register_branch(
+            "TX",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    '{safe_tx}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            prep AS (
+                SELECT
+                    trim(license_number) AS license_number,
+                    {_clean_str_sql('license_type')} AS license_type,
+                    NOT regexp_matches(upper(COALESCE(license_type, '')), 'COMPANY|LLC|CORPORATION') AS is_ind,
+                    upper({_clean_str_sql('status')}) AS status_u,
+                    {_clean_str_sql('full_name')} AS full_nm,
+                    upper({_clean_str_sql('first_name')}) AS fn,
+                    upper({_clean_str_sql('middle_name')}) AS mn,
+                    upper({_clean_str_sql('last_name')}) AS ln,
+                    upper({_clean_str_sql('suffix')}) AS suf,
+                    {_clean_str_sql('related_license_full_name')} AS rel_broker,
+                    upper({_clean_str_sql('county')}) AS county,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(original_license_date, '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim(original_license_date), '')) AS issue_date,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(license_expiration_date, '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim(license_expiration_date), '')) AS expiration_date
+                FROM raw
+                WHERE trim(COALESCE(license_number, '')) <> ''
+            )
+            SELECT
+                'tx_re:' || license_number AS license_uid,
+                'TX' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), 'COMPANY') THEN 'BROKERAGE_ENTITY'
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), 'BROKER') THEN 'BROKER'
+                    ELSE 'SALESPERSON'
+                END AS license_role,
+                (is_ind AND fn IS NOT NULL AND ln IS NOT NULL) AS is_individual_license,
+                (COALESCE(status_u, '') = 'ACTIVE') AS is_active,
+                COALESCE(status_u, 'UNKNOWN') AS license_status,
+                COALESCE(NULLIF(trim(concat_ws(' ', fn, mn, ln, suf)), ''), full_nm) AS full_name,
+                CASE WHEN is_ind THEN fn ELSE NULL END AS first_name,
+                CASE WHEN is_ind THEN mn ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND mn IS NOT NULL THEN NULLIF(substr({_alpha_token_sql('mn')}, 1, 1), '') ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind THEN ln ELSE NULL END AS last_name,
+                suf AS suffix,
+                CASE
+                    WHEN is_ind AND {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} IS NOT NULL AND {_alpha_token_sql('ln')} IS NOT NULL
+                        THEN {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} || ' ' || {_alpha_token_sql('ln')}
+                    ELSE NULL
+                END AS first_last_norm,
+                CASE
+                    WHEN is_ind AND strpos(COALESCE(ln, ''), ' ') > 0 AND {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} IS NOT NULL
+                        THEN {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} || ' ' || {_alpha_token_sql("split_part(ln, ' ', 1)")}
+                    ELSE NULL
+                END AS alt_first_last_norm,
+                CASE WHEN is_ind THEN rel_broker ELSE full_nm END AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                NULL::VARCHAR AS address,
+                NULL::VARCHAR AS city,
+                'TX' AS state,
+                NULL::VARCHAR AS postal_code,
+                county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'data.texas.gov:s7ft-44qi' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY is_active DESC, expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:TX] failed: {exc}", flush=True)
+    finally:
+        if os.path.exists(tx_re_csv):
+            os.unlink(tx_re_csv)
+
+    # 5. Illinois IDFPR Active Real Estate & Leasing Licenses (illinois-edp pzzh-kp68)
+    il_re_raw_csv = os.path.join(stage, "il_idfpr_re_raw.csv")
+    il_re_csv = os.path.join(stage, "il_idfpr_re.csv")
+    try:
+        import csv as _pycsv
+
+        il_where = "upper(license_status)='ACTIVE' AND (upper(description) like '%REAL ESTATE%' OR upper(description) like '%LEASING AGENT%')"
+        nrows_il = _smart_socrata_csv("illinois-edp.data.socrata.com", "pzzh-kp68", il_re_raw_csv, where=il_where, page_size=50_000, workers=6)
+        print(f"[multi_state_re:IL] downloaded {nrows_il:,} active rows from illinois-edp/pzzh-kp68", flush=True)
+        # Re-serialize via stdlib csv to normalize embedded newlines / ragged quotes before DuckDB scan
+        with (
+            open(il_re_raw_csv, "r", encoding="utf-8", errors="replace", newline="") as rfh,
+            open(il_re_csv, "w", encoding="utf-8", newline="") as wfh,
+        ):
+            rdr = _pycsv.reader(rfh)
+            wtr = _pycsv.writer(wfh, quoting=_pycsv.QUOTE_MINIMAL)
+            header = next(rdr, None)
+            if header:
+                ncols = len(header)
+                wtr.writerow(header)
+                for row in rdr:
+                    if len(row) == ncols:
+                        wtr.writerow([c.replace("\r", " ").replace("\n", " ") for c in row])
+                    elif len(row) > ncols:
+                        wtr.writerow([c.replace("\r", " ").replace("\n", " ") for c in row[:ncols]])
+                    elif row:
+                        wtr.writerow([c.replace("\r", " ").replace("\n", " ") for c in row] + [""] * (ncols - len(row)))
+        os.unlink(il_re_raw_csv)
+        safe_il = il_re_csv.replace("'", "''")
+        _register_branch(
+            "IL",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    '{safe_il}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            prep AS (
+                SELECT
+                    trim(license_number) AS license_number,
+                    upper({_clean_str_sql('description')}) AS license_type,
+                    (upper(trim(COALESCE(business, 'N'))) <> 'Y' AND trim(COALESCE(first_name, '')) <> '' AND trim(COALESCE(last_name, '')) <> '') AS is_ind,
+                    upper({_clean_str_sql('license_status')}) AS status_u,
+                    upper({_clean_str_sql('first_name')}) AS fn,
+                    upper({_clean_str_sql('middle')}) AS mn,
+                    upper({_clean_str_sql('last_name')}) AS ln,
+                    upper({_clean_str_sql('suffix')}) AS suf,
+                    COALESCE({_clean_str_sql('businessdba')}, {_clean_str_sql('business_name')}) AS biz_nm,
+                    upper({_clean_str_sql('city')}) AS city,
+                    COALESCE(upper({_clean_str_sql('state')}), 'IL') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE(zip, ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    upper({_clean_str_sql('county')}) AS county,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(original_issue_date, '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim(original_issue_date), '')) AS issue_date,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(expiration_date, '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim(expiration_date), '')) AS expiration_date
+                FROM raw
+                WHERE trim(COALESCE(license_number, '')) <> ''
+                  AND NOT regexp_matches(upper(COALESCE(description, '')), 'APPRAIS|SCHOOL|INSTRUCTOR|BRANCH')
+            )
+            SELECT
+                'il_re:' || license_number AS license_uid,
+                'IL' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN NOT is_ind THEN 'BROKERAGE_ENTITY'
+                    WHEN regexp_matches(COALESCE(license_type, ''), 'MANAGING BROKER') THEN 'BROKER'
+                    WHEN regexp_matches(COALESCE(license_type, ''), 'LEASING AGENT') THEN 'LEASING_AGENT'
+                    WHEN regexp_matches(COALESCE(license_type, ''), 'BROKER') THEN 'ASSOCIATE_BROKER'
+                    ELSE 'SALESPERSON'
+                END AS license_role,
+                is_ind AS is_individual_license,
+                (COALESCE(status_u, '') = 'ACTIVE') AS is_active,
+                COALESCE(status_u, 'ACTIVE') AS license_status,
+                CASE WHEN is_ind THEN NULLIF(trim(concat_ws(' ', fn, mn, ln, suf)), '') ELSE biz_nm END AS full_name,
+                CASE WHEN is_ind THEN fn ELSE NULL END AS first_name,
+                CASE WHEN is_ind THEN mn ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND mn IS NOT NULL THEN NULLIF(substr({_alpha_token_sql('mn')}, 1, 1), '') ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind THEN ln ELSE NULL END AS last_name,
+                suf AS suffix,
+                CASE
+                    WHEN is_ind AND {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} IS NOT NULL AND {_alpha_token_sql('ln')} IS NOT NULL
+                        THEN {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} || ' ' || {_alpha_token_sql('ln')}
+                    ELSE NULL
+                END AS first_last_norm,
+                NULL::VARCHAR AS alt_first_last_norm,
+                biz_nm AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                NULL::VARCHAR AS address,
+                city,
+                state,
+                zip5 AS postal_code,
+                county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'illinois-edp:pzzh-kp68' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:IL] failed: {exc}", flush=True)
+    finally:
+        for p_il in (il_re_raw_csv, il_re_csv):
+            if os.path.exists(p_il):
+                os.unlink(p_il)
+
+    # 6. Virginia DPOR Active Real Estate Brokers, Salespersons & Firms (0225*_act.txt + 0226*__crnt.txt)
+    va_utf8_files: list[str] = []
+    try:
+        with httpx.Client(timeout=30.0, headers={"User-Agent": BROWSER_UA}, follow_redirects=True) as client:
+            r_va = client.get(VA_DPOR_LISTS_URL)
+            r_va.raise_for_status()
+            va_hrefs = sorted(
+                set(
+                    re.findall(
+                        r'href=["\']([^"\']*(?:0225[a-z]*_act|0226[a-z]*__crnt)\.txt)["\']',
+                        r_va.text,
+                        flags=re.I,
+                    )
+                )
+            )
+        if not va_hrefs:
+            raise RuntimeError("No 0225*_act.txt / 0226*__crnt.txt links found on VA DPOR RegulantLists")
+        for idx, h in enumerate(va_hrefs):
+            u_va = h if h.startswith("http") else (VA_DPOR_BASE_URL + "/" + h.lstrip("/"))
+            raw_p = os.path.join(stage, f"va_re_{idx}_raw.txt")
+            utf8_p = os.path.join(stage, f"va_re_{idx}_utf8.txt")
+            download_to_file(u_va, raw_p, timeout=(20, 180), retries=3)
+            with (
+                open(raw_p, "r", encoding="latin-1", errors="replace") as sfh,
+                open(utf8_p, "w", encoding="utf-8") as dfh,
+            ):
+                shutil.copyfileobj(sfh, dfh, length=2 * 1024 * 1024)
+            os.unlink(raw_p)
+            va_utf8_files.append(utf8_p)
+
+        va_paths_sql = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in va_utf8_files) + "]"
+        _register_branch(
+            "VA",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    {va_paths_sql},
+                    all_varchar=true,
+                    header=true,
+                    delim='\\t',
+                    quote='',
+                    escape='',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            prep AS (
+                SELECT
+                    concat_ws('', trim(COALESCE("BOARD", '')), trim(COALESCE("OCCUPATION", '')), trim(COALESCE("CERTIFICATE #", ''))) AS license_number,
+                    upper({_clean_str_sql('"LICENSE RANK"')}) AS rank_code,
+                    trim(COALESCE("INDIVIDUAL NAME", '')) <> '' AS is_ind,
+                    {_clean_str_sql('"INDIVIDUAL NAME"')} AS ind_nm,
+                    {_clean_str_sql('"BUSINESS NAME"')} AS biz_nm,
+                    regexp_extract(
+                        trim(regexp_replace(upper(COALESCE("INDIVIDUAL NAME", '')), '[^A-Z0-9 ]+', ' ', 'g')),
+                        '\\s+(JR|SR|II|III|IV)$',
+                        1
+                    ) AS ext_suf,
+                    list_filter(
+                        string_split(
+                            trim(regexp_replace(
+                                regexp_replace(upper(COALESCE("INDIVIDUAL NAME", '')), '[^A-Z ]+', ' ', 'g'),
+                                '\\s+(JR|SR|II|III|IV)$',
+                                ''
+                            )),
+                            ' '
+                        ),
+                        x -> length(trim(x)) > 0
+                    ) AS toks,
+                    lower({_clean_str_sql('"EMAILADDRESS"')}) AS email_address,
+                    NULLIF(trim(concat_ws(' ', {_clean_str_sql('"FIRST LINE ADDRESS"')}, {_clean_str_sql('"SECOND LINE ADDRESS"')})), '') AS address,
+                    upper({_clean_str_sql('"CITY"')}) AS city,
+                    COALESCE(upper({_clean_str_sql('"STATE"')}), 'VA') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE("FIVE DIGIT ZIP CODE", ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    COALESCE(strftime(try_strptime(trim(COALESCE("CERTIFICATION DATE", '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim("CERTIFICATION DATE"), '')) AS issue_date,
+                    COALESCE(strftime(try_strptime(trim(COALESCE("EXPIRATION DATE", '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim("EXPIRATION DATE"), '')) AS expiration_date
+                FROM raw
+                WHERE trim(COALESCE("CERTIFICATE #", '')) <> ''
+            )
+            SELECT
+                'va_re:' || license_number AS license_uid,
+                'VA' AS licensing_state,
+                license_number,
+                CASE rank_code
+                    WHEN 'BRKR' THEN 'Real Estate Broker'
+                    WHEN 'SALP' THEN 'Real Estate Salesperson'
+                    WHEN 'FIRM' THEN 'Real Estate Firm'
+                    WHEN 'BRNH' THEN 'Real Estate Branch Office'
+                    WHEN 'SOLE' THEN 'Real Estate Sole Proprietor'
+                    ELSE COALESCE(rank_code, 'Real Estate Regulant')
+                END AS license_type,
+                CASE
+                    WHEN NOT is_ind OR rank_code IN ('FIRM', 'BRNH', 'ENTY') THEN 'BROKERAGE_ENTITY'
+                    WHEN rank_code = 'BRKR' THEN 'BROKER'
+                    ELSE 'SALESPERSON'
+                END AS license_role,
+                (is_ind AND len(toks) >= 2) AS is_individual_license,
+                true AS is_active,
+                'ACTIVE' AS license_status,
+                COALESCE(ind_nm, biz_nm) AS full_name,
+                CASE WHEN is_ind AND len(toks) >= 2 THEN toks[1] ELSE NULL END AS first_name,
+                CASE WHEN is_ind AND len(toks) >= 3 THEN array_to_string(list_slice(toks, 2, len(toks) - 1), ' ') ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND len(toks) >= 3 THEN substr(toks[2], 1, 1) ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind AND len(toks) >= 2 THEN toks[len(toks)] ELSE NULL END AS last_name,
+                NULLIF(ext_suf, '') AS suffix,
+                CASE WHEN is_ind AND len(toks) >= 2 THEN toks[1] || ' ' || toks[len(toks)] ELSE NULL END AS first_last_norm,
+                NULL::VARCHAR AS alt_first_last_norm,
+                biz_nm AS brokerage_or_business_name,
+                email_address,
+                address,
+                city,
+                state,
+                zip5 AS postal_code,
+                NULL::VARCHAR AS county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'dpor.virginia.gov:0225_act' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:VA] failed: {exc}", flush=True)
+    finally:
+        for p in va_utf8_files:
+            if os.path.exists(p):
+                os.unlink(p)
+
+    # 7. Colorado DORA Real Estate Brokers & Companies (data.colorado.gov 4zse-6bnw)
+    co_re_csv = os.path.join(stage, "co_dora_re.csv")
+    try:
+        nrows_co = _smart_socrata_csv("data.colorado.gov", "4zse-6bnw", co_re_csv, page_size=50_000, workers=6)
+        print(f"[multi_state_re:CO] downloaded {nrows_co:,} rows from data.colorado.gov/4zse-6bnw", flush=True)
+        safe_co = co_re_csv.replace("'", "''")
+        _register_branch(
+            "CO",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    '{safe_co}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            prep AS (
+                SELECT
+                    concat_ws('.', NULLIF(trim(licenseprefix), ''), trim(licensenumber)) AS license_number,
+                    {_clean_str_sql('licensetype')} AS license_type,
+                    (trim(COALESCE(firstname, '')) <> '' AND trim(COALESCE(lastname, '')) <> '') AS is_ind,
+                    upper({_clean_str_sql('licensestatus')}) AS status_u,
+                    upper({_clean_str_sql('firstname')}) AS fn,
+                    upper({_clean_str_sql('middlename')}) AS mn,
+                    upper({_clean_str_sql('lastname')}) AS ln,
+                    upper({_clean_str_sql('suffix')}) AS suf,
+                    {_clean_str_sql('entityname')} AS ent_nm,
+                    upper({_clean_str_sql('city')}) AS city,
+                    COALESCE(upper({_clean_str_sql('state')}), 'CO') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE(zipcode, ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(licensefirstissuedate, '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim(licensefirstissuedate), '')) AS issue_date,
+                    COALESCE(strftime(try_strptime(trim(COALESCE(licenseexpirationdate, '')), '%m/%d/%Y'), '%Y-%m-%d'), NULLIF(trim(licenseexpirationdate), '')) AS expiration_date
+                FROM raw
+                WHERE trim(COALESCE(licensenumber, '')) <> ''
+                  AND regexp_matches(upper(COALESCE(licensetype, '')), 'REAL ESTATE BROKER|REAL ESTATE COMPANY')
+            )
+            SELECT
+                'co_re:' || license_number AS license_uid,
+                'CO' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN NOT is_ind OR regexp_matches(upper(COALESCE(license_type, '')), 'COMPANY') THEN 'BROKERAGE_ENTITY'
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), 'EMPLOYING|RESPONSIBLE|INDEPENDENT') THEN 'BROKER'
+                    ELSE 'ASSOCIATE_BROKER'
+                END AS license_role,
+                is_ind AS is_individual_license,
+                (COALESCE(status_u, '') = 'ACTIVE') AS is_active,
+                COALESCE(status_u, 'UNKNOWN') AS license_status,
+                CASE WHEN is_ind THEN NULLIF(trim(concat_ws(' ', fn, mn, ln, suf)), '') ELSE ent_nm END AS full_name,
+                CASE WHEN is_ind THEN fn ELSE NULL END AS first_name,
+                CASE WHEN is_ind THEN mn ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND mn IS NOT NULL THEN NULLIF(substr({_alpha_token_sql('mn')}, 1, 1), '') ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind THEN ln ELSE NULL END AS last_name,
+                suf AS suffix,
+                CASE
+                    WHEN is_ind AND {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} IS NOT NULL AND {_alpha_token_sql('ln')} IS NOT NULL
+                        THEN {_alpha_token_sql("split_part(COALESCE(fn, ''), ' ', 1)")} || ' ' || {_alpha_token_sql('ln')}
+                    ELSE NULL
+                END AS first_last_norm,
+                NULL::VARCHAR AS alt_first_last_norm,
+                ent_nm AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                NULL::VARCHAR AS address,
+                city,
+                state,
+                zip5 AS postal_code,
+                NULL::VARCHAR AS county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'data.colorado.gov:4zse-6bnw' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY is_active DESC, expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:CO] failed: {exc}", flush=True)
+    finally:
+        if os.path.exists(co_re_csv):
+            os.unlink(co_re_csv)
+
+    # 8. Connecticut DCP Real Estate Agents & Brokers (data.ct.gov ngch-56tr + 6tja-6vdt sponsoring broker)
+    ct_re_csv = os.path.join(stage, "ct_dcp_re.csv")
+    ct_assoc_csv = os.path.join(stage, "ct_dcp_re_assoc.csv")
+    try:
+        ct_where = "credential in ('REAL ESTATE AGENT', 'REAL ESTATE BROKER')"
+        nrows_ct = _smart_socrata_csv("data.ct.gov", "ngch-56tr", ct_re_csv, where=ct_where, page_size=50_000, workers=6)
+        _smart_socrata_csv("data.ct.gov", "6tja-6vdt", ct_assoc_csv, page_size=50_000, workers=4)
+        print(f"[multi_state_re:CT] downloaded {nrows_ct:,} rows from data.ct.gov/ngch-56tr", flush=True)
+        safe_ct = ct_re_csv.replace("'", "''")
+        safe_cta = ct_assoc_csv.replace("'", "''")
+        _register_branch(
+            "CT",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    '{safe_ct}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            assoc AS (
+                SELECT
+                    trim(salespersoncredential) AS sp_cred,
+                    max({_clean_str_sql('real_estate_broker')}) AS sponsoring_broker
+                FROM read_csv(
+                    '{safe_cta}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+                WHERE trim(COALESCE(salespersoncredential, '')) <> ''
+                GROUP BY 1
+            ),
+            prep AS (
+                SELECT
+                    COALESCE(NULLIF(trim(r.fullcredentialcode), ''), NULLIF(trim(r.credentialid), '')) AS license_number,
+                    upper({_clean_str_sql('r.credential')}) AS license_type,
+                    (upper(trim(COALESCE(r.type, 'INDIVIDUAL'))) = 'INDIVIDUAL' AND trim(COALESCE(r.name, '')) <> '') AS is_ind,
+                    upper({_clean_str_sql('r.status')}) AS status_u,
+                    {_clean_str_sql('r.name')} AS raw_nm,
+                    COALESCE(a.sponsoring_broker, {_clean_str_sql('r.businessname')}, {_clean_str_sql('r.dba')}) AS broker_nm,
+                    regexp_extract(
+                        trim(regexp_replace(upper(COALESCE(r.name, '')), '[^A-Z0-9 ]+', ' ', 'g')),
+                        '\\s+(JR|SR|II|III|IV)$',
+                        1
+                    ) AS ext_suf,
+                    list_filter(
+                        string_split(
+                            trim(regexp_replace(
+                                regexp_replace(upper(COALESCE(r.name, '')), '[^A-Z ]+', ' ', 'g'),
+                                '\\s+(JR|SR|II|III|IV)$',
+                                ''
+                            )),
+                            ' '
+                        ),
+                        x -> length(trim(x)) > 0
+                    ) AS toks,
+                    {_clean_str_sql('r.address')} AS address,
+                    upper({_clean_str_sql('r.city')}) AS city,
+                    COALESCE(upper({_clean_str_sql('r.state')}), 'CT') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE(r.zip, ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    substr(trim(COALESCE(r.issuedate, '')), 1, 10) AS issue_date,
+                    substr(trim(COALESCE(r.expirationdate, '')), 1, 10) AS expiration_date
+                FROM raw r
+                LEFT JOIN assoc a ON trim(r.fullcredentialcode) = a.sp_cred
+                WHERE COALESCE(NULLIF(trim(r.fullcredentialcode), ''), NULLIF(trim(r.credentialid), '')) IS NOT NULL
+            )
+            SELECT
+                'ct_re:' || license_number AS license_uid,
+                'CT' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN NOT is_ind THEN 'BROKERAGE_ENTITY'
+                    WHEN regexp_matches(COALESCE(license_type, ''), 'BROKER') THEN 'BROKER'
+                    ELSE 'SALESPERSON'
+                END AS license_role,
+                (is_ind AND len(toks) >= 2) AS is_individual_license,
+                (COALESCE(status_u, '') = 'ACTIVE') AS is_active,
+                COALESCE(status_u, 'UNKNOWN') AS license_status,
+                COALESCE(raw_nm, broker_nm) AS full_name,
+                CASE WHEN is_ind AND len(toks) >= 2 THEN toks[1] ELSE NULL END AS first_name,
+                CASE WHEN is_ind AND len(toks) >= 3 THEN array_to_string(list_slice(toks, 2, len(toks) - 1), ' ') ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND len(toks) >= 3 THEN substr(toks[2], 1, 1) ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind AND len(toks) >= 2 THEN toks[len(toks)] ELSE NULL END AS last_name,
+                NULLIF(ext_suf, '') AS suffix,
+                CASE WHEN is_ind AND len(toks) >= 2 THEN toks[1] || ' ' || toks[len(toks)] ELSE NULL END AS first_last_norm,
+                NULL::VARCHAR AS alt_first_last_norm,
+                broker_nm AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                address,
+                city,
+                state,
+                zip5 AS postal_code,
+                NULL::VARCHAR AS county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'data.ct.gov:ngch-56tr' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY is_active DESC, expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:CT] failed: {exc}", flush=True)
+    finally:
+        for p in (ct_re_csv, ct_assoc_csv):
+            if os.path.exists(p):
+                os.unlink(p)
+
+    # 9. Delaware Division of Professional Regulation Real Estate (data.delaware.gov pjnv-eaih)
+    de_re_csv = os.path.join(stage, "de_dpr_re.csv")
+    try:
+        nrows_de = _smart_socrata_csv("data.delaware.gov", "pjnv-eaih", de_re_csv, where="profession_id='Real Estate'", page_size=50_000, workers=4)
+        print(f"[multi_state_re:DE] downloaded {nrows_de:,} rows from data.delaware.gov/pjnv-eaih", flush=True)
+        safe_de = de_re_csv.replace("'", "''")
+        _register_branch(
+            "DE",
+            f"""
+            WITH raw AS (
+                SELECT * FROM read_csv(
+                    '{safe_de}',
+                    all_varchar=true,
+                    header=true,
+                    quote='\"',
+                    escape='\"',
+                    strict_mode=false,
+                    null_padding=true,
+                    ignore_errors=true
+                )
+            ),
+            prep AS (
+                SELECT
+                    trim(license_no) AS license_number,
+                    {_clean_str_sql('license_type')} AS license_type,
+                    (trim(COALESCE(first_name, '')) <> '' AND trim(COALESCE(last_name, '')) <> '') AS is_ind,
+                    upper({_clean_str_sql('license_status')}) AS status_u,
+                    list_filter(
+                        string_split(trim(regexp_replace(upper(COALESCE(first_name, '')), '[^A-Z ]+', ' ', 'g')), ' '),
+                        x -> length(trim(x)) > 0
+                    ) AS fn_toks,
+                    upper({_clean_str_sql('last_name')}) AS ln,
+                    {_clean_str_sql('combined_name')} AS comb_nm,
+                    upper({_clean_str_sql('city')}) AS city,
+                    COALESCE(upper({_clean_str_sql('state')}), 'DE') AS state,
+                    NULLIF(substr(regexp_replace(COALESCE(zip_code, ''), '[^0-9]', '', 'g'), 1, 5), '') AS zip5,
+                    substr(trim(COALESCE(issue_date, '')), 1, 10) AS issue_date,
+                    substr(trim(COALESCE(expiration_date, '')), 1, 10) AS expiration_date
+                FROM raw
+                WHERE trim(COALESCE(license_no, '')) <> ''
+            )
+            SELECT
+                'de_re:' || license_number AS license_uid,
+                'DE' AS licensing_state,
+                license_number,
+                license_type,
+                CASE
+                    WHEN NOT is_ind OR regexp_matches(upper(COALESCE(license_type, '')), 'OFFICE|COMPANY|FIRM') THEN 'BROKERAGE_ENTITY'
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), 'ASSOCIATE BROKER') THEN 'ASSOCIATE_BROKER'
+                    WHEN regexp_matches(upper(COALESCE(license_type, '')), 'BROKER') THEN 'BROKER'
+                    ELSE 'SALESPERSON'
+                END AS license_role,
+                (is_ind AND len(fn_toks) >= 1) AS is_individual_license,
+                (COALESCE(status_u, '') = 'ACTIVE') AS is_active,
+                COALESCE(status_u, 'UNKNOWN') AS license_status,
+                CASE
+                    WHEN is_ind AND len(fn_toks) >= 1 THEN NULLIF(trim(concat_ws(' ', array_to_string(fn_toks, ' '), ln)), '')
+                    ELSE comb_nm
+                END AS full_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 1 THEN fn_toks[1] ELSE NULL END AS first_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 2 THEN array_to_string(list_slice(fn_toks, 2, len(fn_toks)), ' ') ELSE NULL END AS middle_name,
+                CASE WHEN is_ind AND len(fn_toks) >= 2 THEN substr(fn_toks[2], 1, 1) ELSE NULL END AS middle_initial,
+                CASE WHEN is_ind THEN ln ELSE NULL END AS last_name,
+                NULL::VARCHAR AS suffix,
+                CASE
+                    WHEN is_ind AND len(fn_toks) >= 1 AND {_alpha_token_sql('ln')} IS NOT NULL
+                        THEN fn_toks[1] || ' ' || {_alpha_token_sql('ln')}
+                    ELSE NULL
+                END AS first_last_norm,
+                NULL::VARCHAR AS alt_first_last_norm,
+                NULL::VARCHAR AS brokerage_or_business_name,
+                NULL::VARCHAR AS email_address,
+                NULL::VARCHAR AS address,
+                city,
+                state,
+                zip5 AS postal_code,
+                NULL::VARCHAR AS county,
+                false AS is_nyc,
+                NULL::VARCHAR AS nyc_borough,
+                issue_date,
+                expiration_date,
+                'data.delaware.gov:pjnv-eaih' AS source_feed,
+                '{ingested_at_utc}' AS ingested_at_utc
+            FROM prep
+            QUALIFY row_number() OVER (PARTITION BY license_number ORDER BY is_active DESC, expiration_date DESC NULLS LAST) = 1
+            """,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [multi_state_re:DE] failed: {exc}", flush=True)
+    finally:
+        if os.path.exists(de_re_csv):
+            os.unlink(de_re_csv)
+
+    if not branches:
+        raise RuntimeError("No state real estate branches succeeded")
+
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE tmp_multi_state_real_estate AS
+        SELECT *
+        FROM ({" UNION ALL ".join(branches)})
+        """
+    )
+    for st_k in list(state_counts.keys()):
+        con.execute(f"DROP TABLE IF EXISTS _mre_{st_k.lower()}")
+
+    tot = con.execute("SELECT count(*) FROM tmp_multi_state_real_estate").fetchone()[0]
+    act_ind = con.execute("SELECT count(*) FROM tmp_multi_state_real_estate WHERE is_individual_license AND is_active").fetchone()[0]
+    return {"rows": tot, "active_individual_rows": act_ind, "by_state": state_counts}
+
+
+# ---------------------------------------------------------------------------
 # Stage 3: Multi-State Individual Insurance Producers (FL DFS + TX TDI + IL DOI)
 # ---------------------------------------------------------------------------
 
@@ -1352,7 +2338,7 @@ async def _lookup_brokercheck_exact_names_async(names: list[str]) -> list[str]:
                         {str(e.get("branch_state") or "").upper() for e in emps if e.get("branch_state")}
                     )
                     # Keep NY / Tri-State commuter belt or nationwide exact match
-                    if b_states and not (set(b_states) & {"NY", "NJ", "CT", "PA", "FL"}):
+                    if b_states and not (set(b_states) & {"CA", "FL", "TX", "NY", "IL", "VA", "CO", "CT", "DE", "NJ", "PA", "MD", "DC"}):
                         continue
                     seen_crds.add(crd)
                     primary_emp = emps[0] if emps else {}
@@ -1627,19 +2613,30 @@ def _build_finra_ny_temp_table(
     *,
     max_priority2_exam_crds: int = 12_000,
 ) -> dict[str, Any]:
-    # Discover any BD-only (non-IAPD) active FINRA reps among NY Real Estate x NY Insurance individuals via sharded exact-name lookup
+    # Discover any BD-only (non-IAPD) active FINRA reps among 9-state Real Estate x P&C Insurance individuals via sharded exact-name lookup
     bd_only_candidate_names = [
         r[0]
         for r in con.execute(
             """
+            WITH active_re AS (
+                SELECT
+                    first_last_norm,
+                    middle_initial,
+                    licensing_state,
+                    count(*) OVER (PARTITION BY licensing_state, first_last_norm) AS st_freq
+                FROM tmp_multi_state_real_estate
+                WHERE is_individual_license AND is_active AND first_last_norm IS NOT NULL
+            )
             SELECT DISTINCT r.first_last_norm
-            FROM tmp_ny_real_estate r
+            FROM active_re r
             JOIN tmp_insurance_producers p
-              ON r.is_individual_license
-             AND p.is_ny_address
-             AND r.first_last_norm = p.first_last_norm
+              ON r.first_last_norm = p.first_last_norm
+             AND (p.state = r.licensing_state OR (r.licensing_state = 'NY' AND p.is_ny_address))
+             AND p.has_pc_producer
              AND (r.middle_initial IS NULL OR p.middle_initial IS NULL OR r.middle_initial = p.middle_initial)
-            WHERE r.first_last_norm IS NOT NULL
+            LEFT JOIN tmp_sec_iapd s
+              ON r.first_last_norm = s.first_last_norm
+            WHERE (r.licensing_state = 'NY' OR (s.crd_number IS NULL AND r.st_freq <= 3))
             ORDER BY 1
             """
         ).fetchall()
@@ -1708,17 +2705,31 @@ def _build_finra_ny_temp_table(
     )
     os.unlink(dir_jsonl)
 
-    # Combine NY / Tri-State commuter belt (NY/NJ/CT) + NY-registered IAPD reps with exact BD-only multi-license hits
+    # Combine NY / Tri-State commuter belt + nationwide IAPD reps matching active 9-state Real Estate rosters
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _finra_ny_spine AS
-        WITH iapd_scope AS (
+        WITH active_re_by_state AS (
+            SELECT DISTINCT first_last_norm, middle_initial, licensing_state
+            FROM tmp_multi_state_real_estate
+            WHERE is_individual_license AND is_active AND first_last_norm IS NOT NULL
+        ),
+        multi_state_re_iapd_crds AS (
+            SELECT DISTINCT i.crd_number
+            FROM tmp_sec_iapd i
+            JOIN active_re_by_state mr
+              ON i.first_last_norm = mr.first_last_norm
+             AND i.primary_branch_state = mr.licensing_state
+             AND (i.middle_initial IS NULL OR mr.middle_initial IS NULL OR i.middle_initial = mr.middle_initial)
+        ),
+        iapd_scope AS (
             SELECT *
             FROM tmp_sec_iapd
             WHERE has_ny_branch_office
                OR ny_ia_approved
                OR primary_branch_state IN ('NY', 'NJ', 'CT')
                OR regexp_matches(COALESCE(all_branch_states_csv, ''), '(^|,)(NY|NJ|CT)(,|$)')
+               OR crd_number IN (SELECT crd_number FROM multi_state_re_iapd_crds)
         ),
         merged AS (
             SELECT
@@ -1942,17 +2953,19 @@ def _build_finra_ny_temp_table(
     else:
         con.execute("CREATE OR REPLACE TEMP TABLE _ny_bar_keys (first_last_norm VARCHAR, middle_initial VARCHAR)")
 
-    # Build distinct blocking keys for NY Real Estate & Insurance Producers (middle-initial compatible!)
+    # Build distinct blocking keys across all 9 Real Estate states & Insurance Producers (state-aware & middle-initial compatible!)
     con.execute(
         """
         CREATE OR REPLACE TEMP TABLE _re_match_keys AS
-        SELECT DISTINCT key_val AS first_last_norm, middle_initial
+        SELECT DISTINCT key_val AS first_last_norm, middle_initial, licensing_state, postal_code
         FROM (
-            SELECT first_last_norm AS key_val, middle_initial FROM tmp_ny_real_estate WHERE is_individual_license AND first_last_norm IS NOT NULL
+            SELECT first_last_norm AS key_val, middle_initial, licensing_state, postal_code
+            FROM tmp_multi_state_real_estate
+            WHERE is_individual_license AND is_active AND first_last_norm IS NOT NULL
             UNION ALL
-            SELECT alt_compound_surname_first_last_norm AS key_val, NULL AS middle_initial FROM tmp_ny_real_estate WHERE is_individual_license AND alt_compound_surname_first_last_norm IS NOT NULL
-            UNION ALL
-            SELECT alt_compound_given_first_last_norm AS key_val, NULL AS middle_initial FROM tmp_ny_real_estate WHERE is_individual_license AND alt_compound_given_first_last_norm IS NOT NULL
+            SELECT alt_first_last_norm AS key_val, NULL AS middle_initial, licensing_state, postal_code
+            FROM tmp_multi_state_real_estate
+            WHERE is_individual_license AND is_active AND alt_first_last_norm IS NOT NULL
         )
         """
     )
@@ -1971,43 +2984,46 @@ def _build_finra_ny_temp_table(
         SELECT DISTINCT
             p.first_last_norm,
             p.middle_initial,
+            p.state AS ins_state,
             p.postal_code,
             p.has_pc_producer,
             f.n_prod,
             f.n_ny
         FROM tmp_insurance_producers p
         JOIN freq f USING (first_last_norm)
-        WHERE p.is_ny_address OR f.n_prod <= 2
+        WHERE p.is_ny_address OR p.state IN ('CA', 'FL', 'TX', 'NY', 'IL', 'VA', 'CO', 'CT', 'DE', 'NJ') OR f.n_prod <= 2
         """
     )
 
-    # Priority 1 (UNCAPPED): 100% of 3-way (Securities x RE x Insurance) candidates, OBA RE/Insurance reps,
+    # Priority 1 (UNCAPPED): 100% of 3-way (Securities x 9-State RE x Insurance) candidates, OBA RE/Insurance reps,
     # and high/medium-specificity 2-way RE or P&C Insurance matches.
     p1_rows = con.execute(
         """
         WITH sec_keys AS (
-            SELECT crd_number, first_last_norm AS k, middle_initial, primary_branch_zip5 FROM _finra_ny_spine WHERE first_last_norm IS NOT NULL
+            SELECT crd_number, first_last_norm AS k, middle_initial, primary_branch_state, primary_branch_zip5 FROM _finra_ny_spine WHERE first_last_norm IS NOT NULL
             UNION ALL
-            SELECT crd_number, alt_first_last_norm AS k, middle_initial, primary_branch_zip5 FROM _finra_ny_spine WHERE alt_first_last_norm IS NOT NULL
+            SELECT crd_number, alt_first_last_norm AS k, middle_initial, primary_branch_state, primary_branch_zip5 FROM _finra_ny_spine WHERE alt_first_last_norm IS NOT NULL
             UNION ALL
-            SELECT crd_number, unnest(string_split(alias_first_last_pipe, '|')) AS k, NULL AS middle_initial, primary_branch_zip5
+            SELECT crd_number, unnest(string_split(alias_first_last_pipe, '|')) AS k, NULL AS middle_initial, primary_branch_state, primary_branch_zip5
             FROM _finra_ny_spine WHERE alias_first_last_pipe IS NOT NULL
         ),
         re_freq AS (
-            SELECT first_last_norm, count(*) AS n_re FROM _re_match_keys GROUP BY 1
+            SELECT licensing_state, first_last_norm, count(*) AS n_re FROM _re_match_keys GROUP BY 1, 2
         ),
         re_hits AS (
             SELECT
                 s.crd_number,
                 bool_or(
                     (s.middle_initial IS NOT NULL AND r.middle_initial IS NOT NULL AND s.middle_initial = r.middle_initial)
-                    OR rf.n_re <= 5
+                    OR (s.primary_branch_zip5 IS NOT NULL AND s.primary_branch_zip5 = r.postal_code)
+                    OR rf.n_re <= 3
                 ) AS strong_re
             FROM sec_keys s
             JOIN _re_match_keys r
               ON s.k = r.first_last_norm
+             AND (r.licensing_state = 'NY' OR s.primary_branch_state = r.licensing_state)
              AND (s.middle_initial IS NULL OR r.middle_initial IS NULL OR s.middle_initial = r.middle_initial)
-            JOIN re_freq rf ON r.first_last_norm = rf.first_last_norm
+            JOIN re_freq rf ON r.licensing_state = rf.licensing_state AND r.first_last_norm = rf.first_last_norm
             GROUP BY 1
         ),
         ins_hits AS (
@@ -2017,11 +3033,12 @@ def _build_finra_ny_temp_table(
                 bool_or(
                     (s.middle_initial IS NOT NULL AND ins.middle_initial IS NOT NULL AND s.middle_initial = ins.middle_initial)
                     OR (s.primary_branch_zip5 IS NOT NULL AND s.primary_branch_zip5 = ins.postal_code)
-                    OR ins.n_ny <= 5
+                    OR ins.n_prod <= 4
                 ) AS strong_ins
             FROM sec_keys s
             JOIN _ins_match_keys ins
               ON s.k = ins.first_last_norm
+             AND (ins.ins_state = s.primary_branch_state OR ins.ins_state = 'NY' OR ins.n_prod <= 2)
              AND (s.middle_initial IS NULL OR ins.middle_initial IS NULL OR s.middle_initial = ins.middle_initial)
             GROUP BY 1
         ),
@@ -2056,17 +3073,19 @@ def _build_finra_ny_temp_table(
     p2_rows = con.execute(
         f"""
         WITH sec_keys AS (
-            SELECT crd_number, first_last_norm AS k, middle_initial FROM _finra_ny_spine WHERE first_last_norm IS NOT NULL
+            SELECT crd_number, first_last_norm AS k, middle_initial, primary_branch_state FROM _finra_ny_spine WHERE first_last_norm IS NOT NULL
         ),
         any_2way AS (
             SELECT DISTINCT s.crd_number, 1 AS tier
             FROM sec_keys s
             JOIN _re_match_keys r ON s.k = r.first_last_norm
+             AND (s.primary_branch_state = r.licensing_state OR r.licensing_state = 'NY')
              AND (s.middle_initial IS NULL OR r.middle_initial IS NULL OR s.middle_initial = r.middle_initial)
             UNION ALL
             SELECT DISTINCT s.crd_number, 2 AS tier
             FROM sec_keys s
             JOIN _ins_match_keys ins ON s.k = ins.first_last_norm
+             AND (ins.ins_state = s.primary_branch_state OR ins.ins_state = 'NY')
              AND (s.middle_initial IS NULL OR ins.middle_initial IS NULL OR s.middle_initial = ins.middle_initial)
             UNION ALL
             SELECT DISTINCT s.crd_number, 3 AS tier
@@ -2382,6 +3401,13 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
             FROM tmp_ny_real_estate
             WHERE is_individual_license AND first_last_norm IS NOT NULL
         ),
+        mre_ind AS (
+            SELECT
+                *,
+                count(*) OVER (PARTITION BY licensing_state, first_last_norm) AS mre_state_freq
+            FROM tmp_multi_state_real_estate
+            WHERE is_individual_license AND is_active AND first_last_norm IS NOT NULL
+        ),
         ins_ny_or_rare AS (
             SELECT
                 p.*,
@@ -2393,7 +3419,7 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 FROM tmp_insurance_producers
                 GROUP BY 1
             ) f USING (first_last_norm)
-            WHERE p.is_ny_address OR f.ins_total_freq <= 2
+            WHERE p.is_ny_address OR p.state IN ('CA', 'FL', 'TX', 'NY', 'IL', 'VA', 'CO', 'CT', 'DE', 'NJ') OR f.ins_total_freq <= 2
         ),
         bar_ny AS (
             SELECT
@@ -2405,14 +3431,63 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
 
         -- Expand Securities person blocking keys (primary + compound + Form U4 aliases)
         sec_keys AS (
-            SELECT crd_number, first_last_norm AS match_key, middle_initial, primary_branch_zip5, 'primary' AS key_kind
+            SELECT crd_number, first_last_norm AS match_key, middle_initial, primary_branch_state, primary_branch_zip5, 'primary' AS key_kind
             FROM tmp_finra_ny_exams WHERE first_last_norm IS NOT NULL
             UNION ALL
-            SELECT crd_number, alt_first_last_norm AS match_key, middle_initial, primary_branch_zip5, 'alt_given' AS key_kind
+            SELECT crd_number, alt_first_last_norm AS match_key, middle_initial, primary_branch_state, primary_branch_zip5, 'alt_given' AS key_kind
             FROM tmp_finra_ny_exams WHERE alt_first_last_norm IS NOT NULL
             UNION ALL
-            SELECT crd_number, unnest(string_split(alias_first_last_pipe, '|')) AS match_key, NULL AS middle_initial, primary_branch_zip5, 'alias' AS key_kind
+            SELECT crd_number, unnest(string_split(alias_first_last_pipe, '|')) AS match_key, NULL AS middle_initial, primary_branch_state, primary_branch_zip5, 'alias' AS key_kind
             FROM tmp_finra_ny_exams WHERE alias_first_last_pipe IS NOT NULL
+        ),
+        -- State-coherent 9-state Real Estate rollup per Securities CRD
+        sec_multi_re_agg AS (
+            SELECT
+                sk.crd_number,
+                array_to_string(list_sort(list_distinct(list(mr.licensing_state))), ',') AS re_licensed_states_csv,
+                len(list_distinct(list(mr.licensing_state || ':' || mr.license_number))) AS re_licenses_count,
+                arg_max(
+                    mr.licensing_state,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
+                ) AS re_primary_state,
+                arg_max(
+                    mr.license_number,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
+                ) AS re_primary_license_number,
+                arg_max(
+                    mr.license_type,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
+                ) AS re_primary_license_type,
+                arg_max(
+                    mr.brokerage_or_business_name,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
+                ) AS re_primary_brokerage_name,
+                arg_max(
+                    mr.city,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
+                ) AS re_primary_city,
+                bool_or(sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial) AS mre_middle_exact,
+                bool_or(sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code) AS mre_zip_exact,
+                min(mr.mre_state_freq) AS mre_name_freq
+            FROM sec_keys sk
+            JOIN mre_ind mr
+              ON sk.match_key = mr.first_last_norm
+             AND (
+                 sk.primary_branch_state = mr.licensing_state
+                 OR (mr.licensing_state IN ('NY', 'CT') AND sk.primary_branch_state IN ('NY', 'NJ', 'CT'))
+             )
+             AND (sk.middle_initial IS NULL OR mr.middle_initial IS NULL OR sk.middle_initial = mr.middle_initial)
+            GROUP BY sk.crd_number
         ),
         re_keys AS (
             SELECT license_number, first_last_norm AS match_key, middle_initial, postal_code, is_nyc, nyc_borough, license_type, business_name, business_city, license_holder_name, re_name_freq
@@ -2482,6 +3557,7 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
             FROM sec_keys sk
             JOIN ins_ny_or_rare ins
               ON sk.match_key = ins.first_last_norm
+             AND (ins.state = sk.primary_branch_state OR (ins.is_ny_address AND sk.primary_branch_state IN ('NY', 'NJ', 'CT')) OR ins.ins_total_freq <= 2)
              AND (sk.middle_initial IS NULL OR ins.middle_initial IS NULL OR sk.middle_initial = ins.middle_initial)
             GROUP BY sk.crd_number
         ),
@@ -2557,7 +3633,7 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 s.has_cfp,
                 s.has_cpa_pfs,
 
-                -- NY Real Estate domain
+                -- NY & Multi-State Real Estate domain
                 (re.ny_re_license_number IS NOT NULL) AS has_ny_real_estate_license,
                 COALESCE(re.has_nyc_real_estate_license, false) AS has_nyc_real_estate_license,
                 re.ny_re_license_number,
@@ -2566,6 +3642,14 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 re.ny_re_city,
                 re.ny_re_zip5,
                 re.ny_re_borough,
+                (re.ny_re_license_number IS NOT NULL OR mre.re_primary_license_number IS NOT NULL) AS has_any_real_estate_license,
+                COALESCE(mre.re_licensed_states_csv, CASE WHEN re.ny_re_license_number IS NOT NULL THEN 'NY' END) AS re_licensed_states_csv,
+                COALESCE(mre.re_licenses_count, CASE WHEN re.ny_re_license_number IS NOT NULL THEN 1 ELSE 0 END) AS re_licenses_count,
+                COALESCE(mre.re_primary_state, CASE WHEN re.ny_re_license_number IS NOT NULL THEN 'NY' END) AS re_primary_state,
+                COALESCE(mre.re_primary_license_number, re.ny_re_license_number) AS re_primary_license_number,
+                COALESCE(mre.re_primary_license_type, re.ny_re_license_type) AS re_primary_license_type,
+                COALESCE(mre.re_primary_brokerage_name, re.ny_re_brokerage_name) AS re_primary_brokerage_name,
+                COALESCE(mre.re_primary_city, re.ny_re_city) AS re_primary_city,
 
                 -- Insurance domain (NPN DOI roster + Form U4 OBA P&C / Insurance disclosures)
                 (COALESCE(ins.ins_npn_has_pc_producer, false) OR s.oba_mentions_pc_insurance) AS has_pc_insurance_license,
@@ -2594,23 +3678,25 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
 
                 -- Entity-Resolution Quality & Confidence Scoring
                 COALESCE(sf.sec_name_freq, 1) AS sec_name_frequency,
-                re.re_name_freq,
+                COALESCE(re.re_name_freq, mre.mre_name_freq) AS re_name_freq,
                 ins.ins_name_freq,
-                COALESCE(re.re_middle_exact, false) AS re_middle_initial_exact,
+                (COALESCE(re.re_middle_exact, false) OR COALESCE(mre.mre_middle_exact, false)) AS re_middle_initial_exact,
                 COALESCE(ins.ins_middle_exact, false) AS ins_middle_initial_exact,
-                (COALESCE(re.re_zip_exact, false) OR COALESCE(ins.ins_zip_exact, false)) AS exact_zip5_match,
+                (COALESCE(re.re_zip_exact, false) OR COALESCE(mre.mre_zip_exact, false) OR COALESCE(ins.ins_zip_exact, false)) AS exact_zip5_match,
                 (
-                    (re.ny_re_license_number IS NOT NULL AND s.oba_mentions_real_estate)
+                    ((re.ny_re_license_number IS NOT NULL OR mre.re_primary_license_number IS NOT NULL) AND s.oba_mentions_real_estate)
                     OR (ins.insurance_npn IS NOT NULL AND s.oba_mentions_insurance)
                 ) AS oba_corroborated_match,
                 CASE
                     WHEN (
                         (
-                            re.ny_re_license_number IS NULL
-                            OR re.re_middle_exact
-                            OR re.re_zip_exact
+                            (re.ny_re_license_number IS NULL AND mre.re_primary_license_number IS NULL)
+                            OR COALESCE(re.re_middle_exact, false)
+                            OR COALESCE(mre.mre_middle_exact, false)
+                            OR COALESCE(re.re_zip_exact, false)
+                            OR COALESCE(mre.mre_zip_exact, false)
                             OR s.oba_mentions_real_estate
-                            OR (COALESCE(sf.sec_name_freq, 1) = 1 AND COALESCE(re.re_name_freq, 1) = 1)
+                            OR (COALESCE(sf.sec_name_freq, 1) = 1 AND COALESCE(re.re_name_freq, mre.mre_name_freq, 1) = 1)
                         )
                         AND (
                             ins.insurance_npn IS NULL
@@ -2622,7 +3708,7 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                     ) THEN 'VERIFIED_HIGH'
                     WHEN (
                         COALESCE(sf.sec_name_freq, 1) <= 3
-                        AND COALESCE(re.re_name_freq, 1) <= 3
+                        AND COALESCE(re.re_name_freq, mre.mre_name_freq, 1) <= 3
                         AND COALESCE(ins.ins_name_freq, 1) <= 3
                     ) THEN 'PROBABLE_MEDIUM'
                     ELSE 'NAME_GEO_LOW'
@@ -2630,9 +3716,11 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
             FROM tmp_finra_ny_exams s
             LEFT JOIN sec_freq sf USING (first_last_norm)
             LEFT JOIN sec_re_best re USING (crd_number)
+            LEFT JOIN sec_multi_re_agg mre USING (crd_number)
             LEFT JOIN sec_ins_best ins USING (crd_number)
             LEFT JOIN sec_bar_best bar USING (crd_number)
             WHERE re.ny_re_license_number IS NOT NULL
+               OR mre.re_primary_license_number IS NOT NULL
                OR ins.insurance_npn IS NOT NULL
                OR bar.ny_bar_registration_number IS NOT NULL
                OR s.oba_mentions_real_estate
@@ -2695,6 +3783,14 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 r.business_city AS ny_re_city,
                 r.postal_code AS ny_re_zip5,
                 r.nyc_borough AS ny_re_borough,
+                true AS has_any_real_estate_license,
+                'NY' AS re_licensed_states_csv,
+                1 AS re_licenses_count,
+                'NY' AS re_primary_state,
+                r.license_number AS re_primary_license_number,
+                r.license_type AS re_primary_license_type,
+                r.business_name AS re_primary_brokerage_name,
+                r.business_city AS re_primary_city,
 
                 ins.has_pc_producer AS has_pc_insurance_license,
                 ins.has_pc_producer AS has_pc_insurance_npn_verified,
@@ -2765,7 +3861,7 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
             *,
             (
                 CAST(has_securities_registration AS INTEGER)
-                + CAST(has_ny_real_estate_license AS INTEGER)
+                + CAST(has_any_real_estate_license AS INTEGER)
                 + CAST(has_any_insurance_license AS INTEGER)
                 + CAST(has_ny_bar_license AS INTEGER)
             ) AS overlap_domain_count,
@@ -2785,6 +3881,14 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 + CAST(has_ny_real_estate_license AS INTEGER)
                 + CAST(has_pc_insurance_license AS INTEGER)
             ) AS target_6_ny_state_credential_count,
+            (
+                CAST(has_sie AS INTEGER)
+                + CAST(has_s7 AS INTEGER)
+                + CAST(has_s79 AS INTEGER)
+                + CAST(has_s66 AS INTEGER)
+                + CAST(has_any_real_estate_license AS INTEGER)
+                + CAST(has_pc_insurance_license AS INTEGER)
+            ) AS target_6_any_state_re_credential_count,
             '{ingested_at_utc}' AS ingested_at_utc
         FROM combined
         """
@@ -2793,12 +3897,14 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
     tot = con.execute("SELECT count(*) FROM tmp_license_overlaps").fetchone()[0]
     all6_nyc = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_nyc_credential_count = 6").fetchone()[0]
     all6_ny = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_ny_state_credential_count = 6").fetchone()[0]
-    five_plus = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_ny_state_credential_count >= 5").fetchone()[0]
+    all6_any_re = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_any_state_re_credential_count = 6").fetchone()[0]
+    five_plus = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_any_state_re_credential_count >= 5").fetchone()[0]
     three_domains = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE overlap_domain_count >= 3").fetchone()[0]
     return {
         "rows": tot,
         "all_6_nyc_count": all6_nyc,
         "all_6_ny_state_count": all6_ny,
+        "all_6_any_state_re_count": all6_any_re,
         "five_or_more_target_creds": five_plus,
         "three_or_more_domains": three_domains,
     }
@@ -2850,7 +3956,8 @@ def run_ingest_all(
     errors: dict[str, str] = {}
 
     need_sec = bool(selected & {DS_SEC_IAPD, DS_FINRA_NY, DS_OVERLAPS})
-    need_re = bool(selected & {DS_NY_RE, DS_FINRA_NY, DS_OVERLAPS})
+    need_re = bool(selected & {DS_NY_RE, DS_MULTI_RE, DS_FINRA_NY, DS_OVERLAPS})
+    need_multi_re = bool(selected & {DS_MULTI_RE, DS_FINRA_NY, DS_OVERLAPS})
     need_ins = bool(selected & {DS_INS_PROD, DS_FINRA_NY, DS_OVERLAPS})
     need_finra = bool(selected & {DS_FINRA_NY, DS_OVERLAPS})
 
@@ -2969,6 +4076,67 @@ def run_ingest_all(
                             feed=FEED,
                             dataset=DS_NY_RE,
                             dataset_uri=uri_re,
+                            status="error",
+                            rows_written=0,
+                            indices_built=[],
+                            watermark=wm,
+                            error=err,
+                        )
+                    raise
+
+        # 2B. Multi-State Real Estate Licensees (CA, FL, TX, NY, IL, VA, CO, CT, DE)
+        if need_multi_re:
+            uri_mre = f"{ACTIVE_BASE}{DS_MULTI_RE}/"
+            if DS_MULTI_RE not in selected and _hydrate_temp_table_from_r2(con, "tmp_multi_state_real_estate", DS_MULTI_RE):
+                pass
+            else:
+                rid_mre = ledger_start(LEDGER_TABLE, FEED, DS_MULTI_RE, uri_mre) if DS_MULTI_RE in selected else None
+                try:
+                    mre_meta = _build_multi_state_real_estate_temp_table(con, stage, ingested_at_utc)
+                    if DS_MULTI_RE in selected:
+                        rows_mre, idx_mre = publish_duckdb_query_to_lance(
+                            con,
+                            "SELECT * FROM tmp_multi_state_real_estate",
+                            uri_mre,
+                            btree_cols=[
+                                "license_uid",
+                                "license_number",
+                                "first_last_norm",
+                                "postal_code",
+                                "expiration_date",
+                            ],
+                            bitmap_cols=[
+                                "licensing_state",
+                                "license_role",
+                                "is_individual_license",
+                                "is_active",
+                                "state",
+                                "is_nyc",
+                            ],
+                            stage_root=stage,
+                        )
+                        ledger_finish(
+                            LEDGER_TABLE,
+                            rid_mre,
+                            feed=FEED,
+                            dataset=DS_MULTI_RE,
+                            dataset_uri=uri_mre,
+                            status="success",
+                            rows_written=rows_mre,
+                            indices_built=idx_mre,
+                            watermark=f"as_of={wm} states={len(mre_meta['by_state'])}",
+                        )
+                        results[DS_MULTI_RE] = {"uri": uri_mre, "rows": rows_mre, "indices": idx_mre, **mre_meta}
+                except Exception as exc:  # noqa: BLE001
+                    err = f"{type(exc).__name__}: {exc}"
+                    errors[DS_MULTI_RE] = err
+                    if DS_MULTI_RE in selected:
+                        ledger_finish(
+                            LEDGER_TABLE,
+                            rid_mre,
+                            feed=FEED,
+                            dataset=DS_MULTI_RE,
+                            dataset_uri=uri_mre,
                             status="error",
                             rows_written=0,
                             indices_built=[],
@@ -3116,6 +4284,7 @@ def run_ingest_all(
                         "person_overlap_uid",
                         "crd_number",
                         "ny_re_license_number",
+                        "re_primary_license_number",
                         "insurance_npn",
                         "first_last_norm",
                         "primary_postal_code",
@@ -3125,7 +4294,10 @@ def run_ingest_all(
                         "overlap_domain_count",
                         "target_6_nyc_credential_count",
                         "target_6_ny_state_credential_count",
+                        "target_6_any_state_re_credential_count",
                         "is_nyc",
+                        "re_primary_state",
+                        "has_any_real_estate_license",
                         "has_all_4_target_securities_exams",
                         "has_nyc_real_estate_license",
                         "has_pc_insurance_license",
