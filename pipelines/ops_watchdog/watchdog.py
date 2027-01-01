@@ -189,6 +189,7 @@ IN_SCOPE_RUNS_TABLES = [
     "trade_contractor_registries_runs",
     "soft_facility_operations_runs",
     "facility_risk_insurance_runs",
+    "individual_professional_licensing_runs",
 ]
 
 # feed -> (runs_table, cadence_hours). Populate ONLY from ACTIVE Trigger schedules.
