@@ -43,6 +43,8 @@ with BTREE + BITMAP scalar indices and records execution state in
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import csv
 import datetime as dt
 import json
 import os
@@ -50,6 +52,7 @@ import re
 import shutil
 import tempfile
 import time
+import traceback
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
@@ -60,6 +63,7 @@ from pipelines._shared.public_ingest_common import (
     ACTIVE_BASE,
     BROWSER_UA,
     MODAL_SECRETS,
+    curl_download_to_file,
     download_socrata_soda_csv,
     download_socrata_soda_parallel_csv,
     download_to_file,
@@ -1801,10 +1805,20 @@ def _build_multi_state_real_estate_temp_table(con, stage: str, ingested_at_utc: 
 def _resolve_fl_dfs_individual_csv_urls() -> list[str]:
     import httpx
 
-    with httpx.Client(timeout=30.0, headers={"User-Agent": BROWSER_UA}, follow_redirects=True) as client:
-        resp = client.get(FL_DFS_BULK_PAGE_URL)
-        resp.raise_for_status()
-        html = resp.text
+    html = ""
+    try:
+        with httpx.Client(timeout=30.0, headers={"User-Agent": BROWSER_UA}, follow_redirects=True) as client:
+            resp = client.get(FL_DFS_BULK_PAGE_URL)
+            resp.raise_for_status()
+            html = resp.text
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [insurance:fl_dfs] httpx BulkDownload fetch failed ({exc}); retrying with curl_cffi", flush=True)
+        from curl_cffi import requests as creq
+
+        r2 = creq.get(FL_DFS_BULK_PAGE_URL, impersonate="chrome", allow_redirects=True, timeout=30)
+        if r2.status_code >= 400:
+            raise RuntimeError(f"HTTP {r2.status_code} fetching {FL_DFS_BULK_PAGE_URL}") from exc
+        html = r2.text
 
     hrefs = re.findall(r'href=["\']([^"\']*AllValidLicensesIndividual[^"\']*\.csv)["\']', html, flags=re.I)
     urls: list[str] = []
@@ -1817,26 +1831,86 @@ def _resolve_fl_dfs_individual_csv_urls() -> list[str]:
     return urls
 
 
+def _download_fl_dfs_csv_with_fallback(url: str, dest: str) -> int:
+    try:
+        nb = download_to_file(url, dest, timeout=(25, 600), retries=3)
+        if nb and nb > 1_000_000:
+            return nb
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN [insurance:fl_dfs] requests download failed for {url} ({exc}); falling back to curl_cffi", flush=True)
+    nb2 = curl_download_to_file(url, dest, timeout=600, retries=3)
+    return int(nb2 or 0)
+
+
+def _clean_fl_dfs_csv_to_utf8(raw_path: str, utf8_path: str) -> int:
+    """Normalize Florida DFS Excel-style ,=\"...\" quoting into clean RFC-4180 UTF-8 CSV."""
+
+    def _norm_lines(fh):
+        for raw_ln in fh:
+            ln = raw_ln.replace("\x00", "")
+            if ln.startswith('="'):
+                ln = '"' + ln[2:]
+            ln = ln.replace(',="', ',"')
+            if ', ="' in ln:
+                ln = re.sub(r',\s*=\"', ',"', ln)
+            yield ln
+
+    rows_out = 0
+    with (
+        open(raw_path, "r", encoding="latin-1", errors="replace", newline="") as rfh,
+        open(utf8_path, "w", encoding="utf-8", newline="") as wfh,
+    ):
+        rdr = csv.reader(_norm_lines(rfh))
+        wtr = csv.writer(wfh, quoting=csv.QUOTE_MINIMAL)
+        header = next(rdr, None)
+        if not header:
+            return 0
+        clean_header = [h.strip().lstrip("\ufeff") for h in header]
+        ncols = len(clean_header)
+        wtr.writerow(clean_header)
+        for row in rdr:
+            if not row:
+                continue
+            cleaned_cells: list[str] = []
+            for cell in row:
+                val = cell.replace("\r", " ").replace("\n", " ").strip()
+                if val.startswith('="') and val.endswith('"'):
+                    val = val[2:-1].strip()
+                cleaned_cells.append(val)
+            if len(cleaned_cells) == ncols:
+                wtr.writerow(cleaned_cells)
+            elif len(cleaned_cells) > ncols:
+                wtr.writerow(cleaned_cells[:ncols])
+            else:
+                wtr.writerow(cleaned_cells + [""] * (ncols - len(cleaned_cells)))
+            rows_out += 1
+    return rows_out
+
+
 def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: str) -> dict[str, Any]:
     counts: dict[str, int] = {}
     branch_selects: list[str] = []
 
     # 3A. Florida DFS Daily Bulk Individual Extracts (A-K + L-Z) — carries NPN, Middle Name, Email, Phone, NY addresses
+    fl_utf8_paths: list[str] = []
     try:
         fl_urls = _resolve_fl_dfs_individual_csv_urls()
-        fl_utf8_paths: list[str] = []
-        for idx, url in enumerate(fl_urls):
+
+        def _fetch_and_clean_fl(idx_url: tuple[int, str]) -> tuple[int, str, int, int]:
+            idx, url = idx_url
             raw_p = os.path.join(stage, f"fl_dfs_ind_{idx}_raw.csv")
             utf8_p = os.path.join(stage, f"fl_dfs_ind_{idx}_utf8.csv")
-            nb = download_to_file(url, raw_p, timeout=(20, 600), retries=3)
-            print(f"[insurance:fl_dfs] downloaded {(nb or 0) / 1e6:.2f} MB from {url}", flush=True)
-            with (
-                open(raw_p, "r", encoding="latin-1", errors="replace") as sfh,
-                open(utf8_p, "w", encoding="utf-8") as dfh,
-            ):
-                shutil.copyfileobj(sfh, dfh, length=4 * 1024 * 1024)
-            os.unlink(raw_p)
-            fl_utf8_paths.append(utf8_p)
+            nb = _download_fl_dfs_csv_with_fallback(url, raw_p)
+            print(f"[insurance:fl_dfs] downloaded {nb / 1e6:.2f} MB from {url}", flush=True)
+            cleaned_rows = _clean_fl_dfs_csv_to_utf8(raw_p, utf8_p)
+            if os.path.exists(raw_p):
+                os.unlink(raw_p)
+            print(f"[insurance:fl_dfs] cleaned shard {idx} -> {cleaned_rows:,} RFC-4180 UTF-8 rows", flush=True)
+            return idx, utf8_p, nb, cleaned_rows
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(fl_urls))) as pool:
+            fl_results = sorted(pool.map(_fetch_and_clean_fl, list(enumerate(fl_urls))), key=lambda x: x[0])
+        fl_utf8_paths = [r[1] for r in fl_results]
 
         paths_sql = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in fl_utf8_paths) + "]"
         con.execute(
@@ -1864,8 +1938,18 @@ def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: st
                     NULL::VARCHAR AS suffix,
                     upper({_clean_str_sql('"License TYCL Desc"')}) AS loa_desc,
                     NULLIF(regexp_replace(trim(COALESCE("License TYCL", '')), '^=\"|\"$', '', 'g'), '') AS tycl_code,
-                    lower({_clean_str_sql('"Email Address"')}) AS email_address,
-                    NULLIF(regexp_replace(trim(COALESCE("Business Phone", '')), '[^0-9]', '', 'g'), '') AS business_phone,
+                    CASE
+                        WHEN regexp_matches(lower(trim(COALESCE("Email Address", ''))), '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+                             AND NOT regexp_matches(lower(trim(COALESCE("Email Address", ''))), '^(none|na|n/a|noemail|null|test)@')
+                            THEN lower(trim("Email Address"))
+                        ELSE NULL
+                    END AS email_address,
+                    CASE
+                        WHEN length(regexp_replace(trim(COALESCE("Business Phone", '')), '[^0-9]', '', 'g')) >= 7
+                             AND NOT regexp_matches(regexp_replace(trim(COALESCE("Business Phone", '')), '[^0-9]', '', 'g'), '^(0+|9999999999|1111111111)$')
+                            THEN regexp_replace(trim(COALESCE("Business Phone", '')), '[^0-9]', '', 'g')
+                        ELSE NULL
+                    END AS business_phone,
                     -- Prefer NY address if either Business or Mailing state is NY
                     CASE
                         WHEN upper(trim(COALESCE("Business State", ''))) = 'NY'
@@ -1937,13 +2021,26 @@ def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: st
             FROM cleaned
             """
         )
+        n_fl, n_fl_em, n_fl_ph = con.execute(
+            "SELECT count(*), count(email_address), count(business_phone) FROM _ins_fl_norm"
+        ).fetchone()
+        print(
+            f"[insurance:fl_dfs] normalized {n_fl:,} rows (emails={n_fl_em:,}, phones={n_fl_ph:,})",
+            flush=True,
+        )
+        if n_fl < 100_000 or n_fl_em < 50_000:
+            raise RuntimeError(f"FL DFS row/email sanity check failed: rows={n_fl}, emails={n_fl_em}")
+        counts["fl_dfs_rows"] = n_fl
+        counts["fl_dfs_email_rows"] = n_fl_em
+        counts["fl_dfs_phone_rows"] = n_fl_ph
+        branch_selects.append("SELECT * FROM _ins_fl_norm")
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR [insurance:fl_dfs] failed: {exc}\n{traceback.format_exc()}", flush=True)
+        raise
+    finally:
         for p in fl_utf8_paths:
             if os.path.exists(p):
                 os.unlink(p)
-        counts["fl_dfs_rows"] = con.execute("SELECT count(*) FROM _ins_fl_norm").fetchone()[0]
-        branch_selects.append("SELECT * FROM _ins_fl_norm")
-    except Exception as exc:  # noqa: BLE001
-        print(f"WARN [insurance:fl_dfs] failed: {exc}", flush=True)
 
     # 3B. Texas TDI Individual Agents & Adjusters (data.texas.gov kxv3-diwf) — carries NPN + 21k+ NY rows
     tx_csv = os.path.join(stage, "tx_tdi_agents.csv")
@@ -2154,11 +2251,15 @@ def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: st
                 COALESCE(
                     'npn:' || COALESCE(k.npn, b.bridged_npn),
                     'person:' || k.first_token_norm || '_' || k.last_norm || ':' || COALESCE(k.zip5, k.licensing_state || '_' || k.license_number)
-                ) AS producer_uid
+                ) AS producer_uid,
+                (CASE WHEN k.state = 'NY' THEN 100 ELSE 0 END)
+                + (CASE WHEN k.state = k.licensing_state THEN 20 ELSE 0 END)
+                + (CASE WHEN k.email_address IS NOT NULL THEN 10 ELSE 0 END)
+                + (CASE WHEN k.address IS NOT NULL THEN 5 ELSE 0 END)
+                + (CASE WHEN k.zip5 IS NOT NULL THEN 2 ELSE 0 END) AS addr_prio
             FROM keyed k
             LEFT JOIN npn_bridge b
-              ON k.npn IS NULL
-             AND k.first_token_norm = b.first_token_norm
+              ON k.first_token_norm = b.first_token_norm
              AND k.last_norm = b.last_norm
              AND k.zip5 = b.zip5
         ),
@@ -2172,19 +2273,16 @@ def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: st
                 arg_max(last_name, length(COALESCE(last_name, ''))) AS last_name,
                 max(suffix) AS suffix,
                 min(first_token_norm) || ' ' || min(last_norm) AS first_last_norm,
-                max(CASE WHEN state = 'NY' THEN address END) AS ny_address,
-                max(address) AS any_address,
-                max(CASE WHEN state = 'NY' THEN city END) AS ny_city,
-                max(city) AS any_city,
+                arg_max(address, addr_prio) FILTER (WHERE address IS NOT NULL) AS primary_address,
+                arg_max(city, addr_prio) FILTER (WHERE city IS NOT NULL) AS primary_city,
                 CASE
                     WHEN bool_or(state = 'NY') THEN 'NY'
-                    ELSE max(state)
+                    ELSE arg_max(state, addr_prio) FILTER (WHERE state IS NOT NULL)
                 END AS state,
-                max(CASE WHEN state = 'NY' THEN zip5 END) AS ny_zip5,
-                max(zip5) AS any_zip5,
+                arg_max(zip5, addr_prio) FILTER (WHERE zip5 IS NOT NULL) AS primary_zip5,
                 bool_or(state = 'NY') AS is_ny_address,
-                max(email_address) AS email_address,
-                max(business_phone) AS business_phone,
+                arg_max(email_address, addr_prio) FILTER (WHERE email_address IS NOT NULL) AS email_address,
+                arg_max(business_phone, addr_prio) FILTER (WHERE business_phone IS NOT NULL) AS business_phone,
                 array_to_string(list_sort(list_distinct(list(licensing_state))), ',') AS licensed_states_csv,
                 len(list_distinct(list(licensing_state))) AS licensed_states_count,
                 array_to_string(list_sort(list_distinct(list(licensing_state || ':' || license_number))), '; ') AS license_numbers_csv,
@@ -2210,16 +2308,16 @@ def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: st
             suffix,
             NULLIF(trim(concat_ws(' ', first_name, middle_name, last_name, suffix)), '') AS full_name,
             first_last_norm,
-            COALESCE(ny_address, any_address) AS address,
-            COALESCE(ny_city, any_city) AS city,
+            primary_address AS address,
+            primary_city AS city,
             state,
-            COALESCE(ny_zip5, any_zip5) AS postal_code,
+            primary_zip5 AS postal_code,
             is_ny_address,
             (
                 is_ny_address
                 AND (
-                    {nyc_zip_pred.replace("postal_code", "COALESCE(ny_zip5, any_zip5)")}
-                    OR COALESCE(ny_city, any_city, '') IN {NYC_CITIES_SQL}
+                    {nyc_zip_pred.replace("postal_code", "primary_zip5")}
+                    OR COALESCE(primary_city, '') IN {NYC_CITIES_SQL}
                 )
             ) AS is_nyc_address,
             email_address,
@@ -2245,10 +2343,21 @@ def _build_multi_state_insurance_temp_table(con, stage: str, ingested_at_utc: st
     con.execute("DROP TABLE IF EXISTS _ins_il_norm")
 
     counts["producers_total"] = con.execute("SELECT count(*) FROM tmp_insurance_producers").fetchone()[0]
+    counts["producers_with_email"] = con.execute(
+        "SELECT count(*) FROM tmp_insurance_producers WHERE email_address IS NOT NULL"
+    ).fetchone()[0]
+    counts["producers_with_phone"] = con.execute(
+        "SELECT count(*) FROM tmp_insurance_producers WHERE business_phone IS NOT NULL"
+    ).fetchone()[0]
     counts["producers_ny"] = con.execute("SELECT count(*) FROM tmp_insurance_producers WHERE is_ny_address").fetchone()[0]
     counts["producers_ny_pc"] = con.execute(
         "SELECT count(*) FROM tmp_insurance_producers WHERE is_ny_address AND has_pc_producer"
     ).fetchone()[0]
+    print(
+        f"[insurance] rolled up {counts['producers_total']:,} producers "
+        f"(with_email={counts['producers_with_email']:,}, with_phone={counts['producers_with_phone']:,}, ny={counts['producers_ny']:,})",
+        flush=True,
+    )
     return counts
 
 
@@ -2613,7 +2722,70 @@ def _build_finra_ny_temp_table(
     *,
     max_priority2_exam_crds: int = 12_000,
 ) -> dict[str, Any]:
-    # Discover any BD-only (non-IAPD) active FINRA reps among 9-state Real Estate x P&C Insurance individuals via sharded exact-name lookup
+    # Pre-register existing R2 FINRA dataset (if present) so previously discovered BD-only CRDs are monotonically preserved
+    has_prev_spine = _register_optional_r2_dataset(
+        con,
+        "r_prev_finra_spine",
+        DS_FINRA_NY,
+        [
+            "crd_number",
+            "first_name",
+            "middle_name",
+            "last_name",
+            "suffix",
+            "first_last_norm",
+            "alias_names_csv",
+            "bc_active",
+            "ia_active",
+            "bc_disclosure_flag",
+            "approved_finra_reg_count",
+            "industry_start_date",
+            "primary_firm_crd",
+            "primary_firm_name",
+            "primary_branch_city",
+            "primary_branch_state",
+            "primary_branch_zip5",
+            "all_branch_states_csv",
+            "all_branch_cities_csv",
+            "all_branch_zips_csv",
+        ],
+    )
+    if has_prev_spine:
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _prev_finra_bd_cache AS
+            SELECT * FROM r_prev_finra_spine
+            """
+        )
+    else:
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _prev_finra_bd_cache (
+                crd_number VARCHAR,
+                first_name VARCHAR,
+                middle_name VARCHAR,
+                last_name VARCHAR,
+                suffix VARCHAR,
+                first_last_norm VARCHAR,
+                alias_names_csv VARCHAR,
+                bc_active BOOLEAN,
+                ia_active BOOLEAN,
+                bc_disclosure_flag BOOLEAN,
+                approved_finra_reg_count INTEGER,
+                industry_start_date VARCHAR,
+                primary_firm_crd VARCHAR,
+                primary_firm_name VARCHAR,
+                primary_branch_city VARCHAR,
+                primary_branch_state VARCHAR,
+                primary_branch_zip5 VARCHAR,
+                all_branch_states_csv VARCHAR,
+                all_branch_cities_csv VARCHAR,
+                all_branch_zips_csv VARCHAR
+            )
+            """
+        )
+
+    # Discover any NEW BD-only (non-IAPD) active FINRA reps among 9-state Real Estate x P&C Insurance individuals via sharded exact-name lookup
     bd_only_candidate_names = [
         r[0]
         for r in con.execute(
@@ -2626,18 +2798,31 @@ def _build_finra_ny_temp_table(
                     count(*) OVER (PARTITION BY licensing_state, first_last_norm) AS st_freq
                 FROM tmp_multi_state_real_estate
                 WHERE is_individual_license AND is_active AND first_last_norm IS NOT NULL
+            ),
+            cands AS (
+                SELECT
+                    r.first_last_norm,
+                    bool_or(r.licensing_state = 'NY') AS is_ny_re,
+                    min(r.st_freq) AS min_st_freq
+                FROM active_re r
+                JOIN tmp_insurance_producers p
+                  ON r.first_last_norm = p.first_last_norm
+                 AND (p.state = r.licensing_state OR (r.licensing_state = 'NY' AND p.is_ny_address))
+                 AND p.has_pc_producer
+                 AND (r.middle_initial IS NULL OR p.middle_initial IS NULL OR r.middle_initial = p.middle_initial)
+                LEFT JOIN tmp_sec_iapd s
+                  ON r.first_last_norm = s.first_last_norm
+                LEFT JOIN _prev_finra_bd_cache prev
+                  ON r.first_last_norm = prev.first_last_norm
+                WHERE prev.crd_number IS NULL
+                  AND s.crd_number IS NULL
+                  AND (r.licensing_state = 'NY' OR r.st_freq <= 2)
+                GROUP BY 1
             )
-            SELECT DISTINCT r.first_last_norm
-            FROM active_re r
-            JOIN tmp_insurance_producers p
-              ON r.first_last_norm = p.first_last_norm
-             AND (p.state = r.licensing_state OR (r.licensing_state = 'NY' AND p.is_ny_address))
-             AND p.has_pc_producer
-             AND (r.middle_initial IS NULL OR p.middle_initial IS NULL OR r.middle_initial = p.middle_initial)
-            LEFT JOIN tmp_sec_iapd s
-              ON r.first_last_norm = s.first_last_norm
-            WHERE (r.licensing_state = 'NY' OR (s.crd_number IS NULL AND r.st_freq <= 3))
-            ORDER BY 1
+            SELECT first_last_norm
+            FROM cands
+            ORDER BY is_ny_re DESC, min_st_freq ASC, first_last_norm ASC
+            LIMIT 2500
             """
         ).fetchall()
     ]
@@ -2646,7 +2831,7 @@ def _build_finra_ny_temp_table(
     if bd_only_candidate_names:
         name_shards = [bd_only_candidate_names[i : i + 100] for i in range(0, len(bd_only_candidate_names), 100)]
         print(
-            f"[finra_ny] probing {len(bd_only_candidate_names):,} NY RE x Insurance exact names across {len(name_shards)} Modal shard(s) for BD-only CRDs",
+            f"[finra_ny] probing {len(bd_only_candidate_names):,} NY/9-state RE x Insurance exact names across {len(name_shards)} Modal shard(s) for BD-only CRDs",
             flush=True,
         )
         seen_bd_crds: set[str] = set()
@@ -2676,31 +2861,67 @@ def _build_finra_ny_temp_table(
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _bc_dir_raw AS
-        SELECT * FROM read_json(
-            '{safe_dir}',
-            format='newline_delimited',
-            columns={{
-                'crd_number': 'VARCHAR',
-                'first_name': 'VARCHAR',
-                'middle_name': 'VARCHAR',
-                'last_name': 'VARCHAR',
-                'name_suffix': 'VARCHAR',
-                'other_names_csv': 'VARCHAR',
-                'bc_scope': 'VARCHAR',
-                'ia_scope': 'VARCHAR',
-                'bc_disclosure_flag': 'BOOLEAN',
-                'approved_finra_reg_count': 'INTEGER',
-                'industry_start_date': 'VARCHAR',
-                'primary_firm_crd': 'VARCHAR',
-                'primary_firm_name': 'VARCHAR',
-                'primary_branch_city': 'VARCHAR',
-                'primary_branch_state': 'VARCHAR',
-                'primary_branch_zip5': 'VARCHAR',
-                'all_branch_states_csv': 'VARCHAR',
-                'all_branch_cities_csv': 'VARCHAR',
-                'all_branch_zips_csv': 'VARCHAR'
-            }}
+        WITH fresh_bc AS (
+            SELECT *, 1 AS src_prio FROM read_json(
+                '{safe_dir}',
+                format='newline_delimited',
+                columns={{
+                    'crd_number': 'VARCHAR',
+                    'first_name': 'VARCHAR',
+                    'middle_name': 'VARCHAR',
+                    'last_name': 'VARCHAR',
+                    'name_suffix': 'VARCHAR',
+                    'other_names_csv': 'VARCHAR',
+                    'bc_scope': 'VARCHAR',
+                    'ia_scope': 'VARCHAR',
+                    'bc_disclosure_flag': 'BOOLEAN',
+                    'approved_finra_reg_count': 'INTEGER',
+                    'industry_start_date': 'VARCHAR',
+                    'primary_firm_crd': 'VARCHAR',
+                    'primary_firm_name': 'VARCHAR',
+                    'primary_branch_city': 'VARCHAR',
+                    'primary_branch_state': 'VARCHAR',
+                    'primary_branch_zip5': 'VARCHAR',
+                    'all_branch_states_csv': 'VARCHAR',
+                    'all_branch_cities_csv': 'VARCHAR',
+                    'all_branch_zips_csv': 'VARCHAR'
+                }}
+            )
+        ),
+        prev_bd_only AS (
+            SELECT
+                p.crd_number,
+                p.first_name,
+                p.middle_name,
+                p.last_name,
+                p.suffix AS name_suffix,
+                p.alias_names_csv AS other_names_csv,
+                CASE WHEN COALESCE(p.bc_active, false) THEN 'ACTIVE' ELSE NULL END AS bc_scope,
+                CASE WHEN COALESCE(p.ia_active, false) THEN 'ACTIVE' ELSE NULL END AS ia_scope,
+                COALESCE(p.bc_disclosure_flag, false) AS bc_disclosure_flag,
+                COALESCE(p.approved_finra_reg_count, 0) AS approved_finra_reg_count,
+                p.industry_start_date,
+                p.primary_firm_crd,
+                p.primary_firm_name,
+                p.primary_branch_city,
+                p.primary_branch_state,
+                p.primary_branch_zip5,
+                p.all_branch_states_csv,
+                p.all_branch_cities_csv,
+                p.all_branch_zips_csv,
+                2 AS src_prio
+            FROM _prev_finra_bd_cache p
+            LEFT JOIN tmp_sec_iapd s ON p.crd_number = s.crd_number
+            WHERE s.crd_number IS NULL AND trim(COALESCE(p.crd_number, '')) <> ''
+        ),
+        unioned_bc AS (
+            SELECT * FROM fresh_bc
+            UNION ALL
+            SELECT * FROM prev_bd_only
         )
+        SELECT * EXCLUDE (src_prio)
+        FROM unioned_bc
+        QUALIFY row_number() OVER (PARTITION BY crd_number ORDER BY src_prio ASC) = 1
         """
     )
     os.unlink(dir_jsonl)
@@ -3476,6 +3697,12 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                     + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
                     + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
                 ) AS re_primary_city,
+                arg_max(
+                    mr.email_address,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN mr.is_nyc THEN 20 ELSE 0 END)
+                ) FILTER (WHERE mr.email_address IS NOT NULL AND strpos(mr.email_address, '@') > 0) AS re_email,
                 bool_or(sk.middle_initial IS NOT NULL AND mr.middle_initial IS NOT NULL AND sk.middle_initial = mr.middle_initial) AS mre_middle_exact,
                 bool_or(sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = mr.postal_code) AS mre_zip_exact,
                 min(mr.mre_state_freq) AS mre_name_freq
@@ -3552,12 +3779,29 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 bool_or(sk.middle_initial IS NOT NULL AND ins.middle_initial IS NOT NULL AND sk.middle_initial = ins.middle_initial) AS ins_middle_exact,
                 bool_or(sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = ins.postal_code) AS ins_zip_exact,
                 min(ins.ins_total_freq) AS ins_name_freq,
-                max(ins.email_address) AS insurance_email,
-                max(ins.business_phone) AS insurance_phone
+                arg_max(
+                    ins.email_address,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND ins.middle_initial IS NOT NULL AND sk.middle_initial = ins.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = ins.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN ins.is_ny_address THEN 20 ELSE 0 END)
+                    + (CASE WHEN ins.has_pc_producer THEN 10 ELSE 0 END)
+                ) FILTER (WHERE ins.email_address IS NOT NULL) AS insurance_email,
+                arg_max(
+                    ins.business_phone,
+                    (CASE WHEN sk.middle_initial IS NOT NULL AND ins.middle_initial IS NOT NULL AND sk.middle_initial = ins.middle_initial THEN 100 ELSE 0 END)
+                    + (CASE WHEN sk.primary_branch_zip5 IS NOT NULL AND sk.primary_branch_zip5 = ins.postal_code THEN 50 ELSE 0 END)
+                    + (CASE WHEN ins.is_ny_address THEN 20 ELSE 0 END)
+                    + (CASE WHEN ins.has_pc_producer THEN 10 ELSE 0 END)
+                ) FILTER (WHERE ins.business_phone IS NOT NULL) AS insurance_phone
             FROM sec_keys sk
             JOIN ins_ny_or_rare ins
               ON sk.match_key = ins.first_last_norm
-             AND (ins.state = sk.primary_branch_state OR (ins.is_ny_address AND sk.primary_branch_state IN ('NY', 'NJ', 'CT')) OR ins.ins_total_freq <= 2)
+             AND (
+                 ins.state = sk.primary_branch_state
+                 OR ((ins.is_ny_address OR ins.state IN ('NY', 'NJ', 'CT')) AND sk.primary_branch_state IN ('NY', 'NJ', 'CT'))
+                 OR (ins.postal_code IS NOT NULL AND ins.postal_code = sk.primary_branch_zip5)
+                 OR ins.ins_total_freq <= 2
+             )
              AND (sk.middle_initial IS NULL OR ins.middle_initial IS NULL OR sk.middle_initial = ins.middle_initial)
             GROUP BY sk.crd_number
         ),
@@ -3662,6 +3906,9 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 substr(ins.insurance_loas_raw, 1, 500) AS insurance_lines_of_authority_csv,
                 ins.insurance_email,
                 ins.insurance_phone,
+                mre.re_email,
+                COALESCE(ins.insurance_email, mre.re_email) AS contact_email,
+                (COALESCE(ins.insurance_email, mre.re_email) IS NOT NULL) AS has_contact_email,
 
                 -- NY Bar / Legal domain
                 (bar.ny_bar_registration_number IS NOT NULL) AS has_ny_bar_license,
@@ -3802,6 +4049,9 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
                 substr(ins.lines_of_authority_csv, 1, 500) AS insurance_lines_of_authority_csv,
                 ins.email_address AS insurance_email,
                 ins.business_phone AS insurance_phone,
+                NULL::VARCHAR AS re_email,
+                ins.email_address AS contact_email,
+                (ins.email_address IS NOT NULL) AS has_contact_email,
 
                 false AS has_ny_bar_license,
                 NULL::VARCHAR AS ny_bar_registration_number,
@@ -3895,6 +4145,8 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
     )
 
     tot = con.execute("SELECT count(*) FROM tmp_license_overlaps").fetchone()[0]
+    with_contact_em = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE contact_email IS NOT NULL").fetchone()[0]
+    with_ins_ph = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE insurance_phone IS NOT NULL").fetchone()[0]
     all6_nyc = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_nyc_credential_count = 6").fetchone()[0]
     all6_ny = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_ny_state_credential_count = 6").fetchone()[0]
     all6_any_re = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE target_6_any_state_re_credential_count = 6").fetchone()[0]
@@ -3902,6 +4154,8 @@ def _build_license_overlaps_temp_table(con, ingested_at_utc: str) -> dict[str, A
     three_domains = con.execute("SELECT count(*) FROM tmp_license_overlaps WHERE overlap_domain_count >= 3").fetchone()[0]
     return {
         "rows": tot,
+        "with_contact_email": with_contact_em,
+        "with_insurance_phone": with_ins_ph,
         "all_6_nyc_count": all6_nyc,
         "all_6_ny_state_count": all6_ny,
         "all_6_any_state_re_count": all6_any_re,
@@ -4164,6 +4418,7 @@ def run_ingest_all(
                                 "npn",
                                 "first_last_norm",
                                 "postal_code",
+                                "email_address",
                             ],
                             bitmap_cols=[
                                 "state",
@@ -4208,67 +4463,70 @@ def run_ingest_all(
         # 4. FINRA NY/Tri-State Individuals & Exam Profiles
         if need_finra:
             uri_fin = f"{ACTIVE_BASE}{DS_FINRA_NY}/"
-            rid_fin = ledger_start(LEDGER_TABLE, FEED, DS_FINRA_NY, uri_fin) if DS_FINRA_NY in selected else None
-            try:
-                fin_meta = _build_finra_ny_temp_table(
-                    con,
-                    stage,
-                    ingested_at_utc,
-                    max_priority2_exam_crds=max_priority2_exam_crds,
-                )
-                if DS_FINRA_NY in selected:
-                    rows_fin, idx_fin = publish_duckdb_query_to_lance(
+            if DS_FINRA_NY not in selected and _hydrate_temp_table_from_r2(con, "tmp_finra_ny_exams", DS_FINRA_NY):
+                pass
+            else:
+                rid_fin = ledger_start(LEDGER_TABLE, FEED, DS_FINRA_NY, uri_fin) if DS_FINRA_NY in selected else None
+                try:
+                    fin_meta = _build_finra_ny_temp_table(
                         con,
-                        "SELECT * FROM tmp_finra_ny_exams",
-                        uri_fin,
-                        btree_cols=[
-                            "crd_number",
-                            "first_last_norm",
-                            "primary_firm_crd",
-                            "primary_branch_zip5",
-                        ],
-                        bitmap_cols=[
-                            "bc_active",
-                            "ia_active",
-                            "exams_enriched",
-                            "has_ny_branch_office",
-                            "has_nyc_branch_office",
-                            "has_sie",
-                            "has_s7",
-                            "has_s79",
-                            "has_s66",
-                        ],
-                        stage_root=stage,
+                        stage,
+                        ingested_at_utc,
+                        max_priority2_exam_crds=max_priority2_exam_crds,
                     )
-                    ledger_finish(
-                        LEDGER_TABLE,
-                        rid_fin,
-                        feed=FEED,
-                        dataset=DS_FINRA_NY,
-                        dataset_uri=uri_fin,
-                        status="success",
-                        rows_written=rows_fin,
-                        indices_built=idx_fin,
-                        watermark=f"as_of={wm} enriched={fin_meta['total_exams_enriched']}",
-                    )
-                    results[DS_FINRA_NY] = {"uri": uri_fin, "rows": rows_fin, "indices": idx_fin, **fin_meta}
-            except Exception as exc:  # noqa: BLE001
-                err = f"{type(exc).__name__}: {exc}"
-                errors[DS_FINRA_NY] = err
-                if DS_FINRA_NY in selected:
-                    ledger_finish(
-                        LEDGER_TABLE,
-                        rid_fin,
-                        feed=FEED,
-                        dataset=DS_FINRA_NY,
-                        dataset_uri=uri_fin,
-                        status="error",
-                        rows_written=0,
-                        indices_built=[],
-                        watermark=wm,
-                        error=err,
-                    )
-                raise
+                    if DS_FINRA_NY in selected:
+                        rows_fin, idx_fin = publish_duckdb_query_to_lance(
+                            con,
+                            "SELECT * FROM tmp_finra_ny_exams",
+                            uri_fin,
+                            btree_cols=[
+                                "crd_number",
+                                "first_last_norm",
+                                "primary_firm_crd",
+                                "primary_branch_zip5",
+                            ],
+                            bitmap_cols=[
+                                "bc_active",
+                                "ia_active",
+                                "exams_enriched",
+                                "has_ny_branch_office",
+                                "has_nyc_branch_office",
+                                "has_sie",
+                                "has_s7",
+                                "has_s79",
+                                "has_s66",
+                            ],
+                            stage_root=stage,
+                        )
+                        ledger_finish(
+                            LEDGER_TABLE,
+                            rid_fin,
+                            feed=FEED,
+                            dataset=DS_FINRA_NY,
+                            dataset_uri=uri_fin,
+                            status="success",
+                            rows_written=rows_fin,
+                            indices_built=idx_fin,
+                            watermark=f"as_of={wm} enriched={fin_meta['total_exams_enriched']}",
+                        )
+                        results[DS_FINRA_NY] = {"uri": uri_fin, "rows": rows_fin, "indices": idx_fin, **fin_meta}
+                except Exception as exc:  # noqa: BLE001
+                    err = f"{type(exc).__name__}: {exc}"
+                    errors[DS_FINRA_NY] = err
+                    if DS_FINRA_NY in selected:
+                        ledger_finish(
+                            LEDGER_TABLE,
+                            rid_fin,
+                            feed=FEED,
+                            dataset=DS_FINRA_NY,
+                            dataset_uri=uri_fin,
+                            status="error",
+                            rows_written=0,
+                            indices_built=[],
+                            watermark=wm,
+                            error=err,
+                        )
+                    raise
 
         # 5. Cross-Domain Individual Professional License Overlaps Mart
         if DS_OVERLAPS in selected:
@@ -4288,6 +4546,7 @@ def run_ingest_all(
                         "insurance_npn",
                         "first_last_norm",
                         "primary_postal_code",
+                        "contact_email",
                     ],
                     bitmap_cols=[
                         "match_confidence_tier",
@@ -4302,6 +4561,7 @@ def run_ingest_all(
                         "has_nyc_real_estate_license",
                         "has_pc_insurance_license",
                         "has_ny_bar_license",
+                        "has_contact_email",
                     ],
                     stage_root=stage,
                 )
