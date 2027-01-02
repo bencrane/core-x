@@ -907,7 +907,7 @@ SOURCES: tuple[SourceDef, ...] = (
     ),
     SourceDef(
         "individual_professional_licensing",
-        "SEC IAPD Representatives, FINRA NY/Tri-State Exams, NY DOS Real Estate & Multi-State Insurance Producers",
+        "SEC IAPD Representatives, FINRA Exams, 24-State Real Estate, 37-State Insurance Producers & 50-State Coverage Audit",
         "corporate_registries",
         True,
         "on-demand primary individual licensing & multi-license overlap snapshot (no continuous cron)",
@@ -926,9 +926,10 @@ SOURCES: tuple[SourceDef, ...] = (
             "s3://data-sink/active/multi_state_insurance_producers/",
             "s3://data-sink/active/finra_ny_individuals_and_exams/",
             "s3://data-sink/active/individual_professional_license_overlaps/",
+            "s3://data-sink/active/state_licensing_coverage_audit/",
         ),
         "https://reports.adviserinfo.sec.gov/reports/CompilationReports/CompilationReports.manifest.json",
-        "On-demand snapshot (no recurring cron): nationwide SEC IAPD individual compilation + OBA flags, 9-state active real estate licensees (CA/FL/TX/NY/IL/VA/CO/CT/DE), FL/TX/IL DOI individual insurance producers by NPN & P&C/L&H LOA, FINRA exam profiles (SIE/S7/S79/S66/S24), and cross-domain licensure overlap mart.",
+        "On-demand snapshot (no recurring cron): nationwide SEC IAPD individual compilation + OBA flags, 29-jurisdiction active real estate licensees (CA/FL/TX/NY/IL/VA/CO/CT/DE + OH/MI/KS/NV/OR/ID/IA/RI/ME/WV/NC/TN/OK/LA/DC/KY/NM/WY/AL/MS), 37-jurisdiction individual insurance producers (9 bulk DOIs FL/TX/IL/IA/NV/ME/VT/OH/MS + 28 NAIC SBS REST jurisdictions w/ direct email/phone), FINRA exam profiles (SIE/S7/S79/S66/S24), cross-domain licensure overlap mart, and 102-row 50-state+DC coverage audit.",
     ),
     SourceDef(
         "soft_facility_operations",
